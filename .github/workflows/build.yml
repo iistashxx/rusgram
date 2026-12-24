@@ -8,6 +8,12 @@ on:
         options: [all, server, android, ios, both]
         default: all
         required: true
+      ios_runner:
+        description: 'Mac для iOS (Xcode 27.1 рекомендован, Xcode 26 экспериментально)'
+        type: choice
+        options: [xcode-27, macos-26, macos-26-intel, macos-15, macos-15-intel, macos-latest]
+        default: xcode-27
+        required: true
 permissions:
   contents: read
 
@@ -451,10 +457,20 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Android SDK and native sources
+      - name: Install Android SDK, NDK and CMake
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.22.1'
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Check Android SDK and fetch native sources
         run: |
           set -euo pipefail
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          for item in platforms/android-36/android.jar build-tools/36.0.0/apksigner ndk/27.2.12479018/source.properties cmake/3.22.1/bin/cmake; do
+            if [[ ! -f "$ANDROID_HOME/$item" ]]; then
+              echo "::error::Missing Android SDK component $item"
+              exit 1
+            fi
+          done
           git -C android submodule update --init --recursive --depth 1 --jobs 3
       - name: Configure private server for Android
         run: |
@@ -604,14 +620,32 @@ jobs:
           if-no-files-found: error
   ios:
     if: inputs.platform != 'android' && inputs.platform != 'server'
-    runs-on: xcode-27
+    name: iOS on ${{ inputs.ios_runner }}
+    runs-on: ${{ inputs.ios_runner }}
     timeout-minutes: 340
     steps:
-      - name: Check Xcode and Git LFS
+      - name: Choose Xcode and check Git LFS
         run: |
-          set -eu
+          set -euo pipefail
+          selected=""
+          for v in 27.1 27.2 27.3 27.0 26.6 26.5 26.4.1 26.3 26.2 26.1.1 26.0.1; do
+            candidate="/Applications/Xcode_$v.app/Contents/Developer"
+            if [[ -x "$candidate/usr/bin/xcodebuild" ]]; then
+              selected="$candidate"
+              break
+            fi
+          done
+          if [[ -n "$selected" ]]; then
+            sudo xcode-select -s "$selected"
+            export DEVELOPER_DIR="$selected"
+            echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+          fi
           xcodebuild -version
-          test "$(uname -m)" = arm64
+          xcrun --sdk iphoneos --show-sdk-version
+          uname -m
+          if ! xcodebuild -version | grep -E '^Xcode 27[.]1$' >/dev/null; then
+            echo "::warning::Client targets Xcode 27.1. If compilation fails with this SDK, select xcode-27."
+          fi
           command -v git-lfs || brew install git-lfs
           git lfs install
       - uses: actions/checkout@v6
@@ -621,6 +655,25 @@ jobs:
           path: ios
           lfs: true
           persist-credentials: false
+      - name: Verify Bazel version for this Mac
+        working-directory: ios
+        run: |
+          python3 - <<'BAZEL'
+          from pathlib import Path
+          import json, platform
+          path = Path("versions.json")
+          data = json.loads(path.read_text())
+          sha = {
+              "arm64": "dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6",
+              "x86_64": "14c9bcb01303b38192e0e2895051c1bcf19bf89d7e416f5aeeeb48b6b624cfbf",
+          }
+          if data["bazel"] != "9.2.0:" + sha["arm64"]:
+              raise SystemExit("Unexpected upstream Bazel version")
+          arch = platform.machine()
+          data["bazel"] = "9.2.0:" + sha[arch]
+          path.write_text(json.dumps(data, indent=2) + "\n")
+          print("Bazel 9.2.0 for", arch)
+          BAZEL
       - name: Fetch dependencies at their pinned commits
         working-directory: ios
         run: |
@@ -709,6 +762,34 @@ jobs:
           
           ios()
           PY
+      - name: Configure unsigned device packaging for Luma
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          test "$(git -C build-system/bazel-rules/rules_apple rev-parse HEAD)" = 485016eb5b0948cc17307064e7977a6d68e94046
+          python3 - <<'PROFILE'
+          from pathlib import Path
+          path = Path("build-system/bazel-rules/rules_apple/apple/internal/ios_rules.bzl")
+          source = path.read_text()
+          start = source.index("def _ios_application_impl(ctx):")
+          end = source.index("def _ios_app_clip_impl(ctx):", start)
+          app = source[start:end]
+          original = "    if platform_prerequisites.platform.is_device:\n        processor_partials.append(\n            partials.provisioning_profile_partial("
+          if app.count(original) != 1:
+              raise SystemExit("Unexpected rules_apple device packaging rule")
+          # This app is packaged unsigned for signing after download.
+          # Keep the normal profile check for signed products and every other target.
+          guard = """    luma_unsigned = (
+                  label.package == "Telegram" and
+                  label.name == "Telegram" and
+                  "disable_legacy_signing" in features and
+                  provisioning_profile == None
+              )
+              if platform_prerequisites.platform.is_device and not luma_unsigned:"""
+          app = app.replace(original, guard + "\n" + original.split("\n", 1)[1])
+          path.write_text(source[:start] + app + source[end:])
+          print("Prepared //Telegram:Telegram for unsigned device packaging")
+          PROFILE
       - name: Build device IPA for personal signing
         working-directory: ios
         run: |
@@ -724,6 +805,9 @@ jobs:
           assert p['CFBundleIdentifier']=='org.lumaprivate.messenger'
           assert 'iPhoneOS' in p['CFBundleSupportedPlatforms']
           assert z.getinfo(app+p['CFBundleExecutable']).file_size>0
+          if app+'embedded.mobileprovision' in z.namelist():
+              raise SystemExit("Unexpected embedded profile in the unsigned IPA")
+          print("Validated Luma device IPA for later signing")
           PY
       - uses: actions/upload-artifact@v7
         with:
