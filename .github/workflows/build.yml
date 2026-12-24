@@ -1,0 +1,44 @@
+name: Luma Accounts
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Платформа
+        type: choice
+        options: [all, server, android, ios, both]
+        default: all
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  server:
+    if: inputs.platform == 'server' || inputs.platform == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 127.0.0.1:16379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s
+          --health-timeout 3s --health-retries 15
+    env:
+      GOMAXPROCS: '2'
+      GOMEMLIMIT: '4GiB'
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: iamxvbaba/gramsrv
+          ref: c70961bcdd5ef13f7dfa1e66f46d99e4f1b8e003
+          path: server
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Configure GramSrv and prepare Ubuntu installer
+        run: |
+          python3 - <<'PY'
