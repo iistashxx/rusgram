@@ -615,7 +615,8 @@ jobs:
             keytool -genkeypair -alias luma -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Luma Test" -keystore "$ks" -storepass:env ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD -keypass:env ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD
           fi
           unset STORE
-          bash gradlew --no-daemon --max-workers=2 -Pandroid.injected.build.abi=arm64-v8a -Pkotlin.compiler.execution.strategy=in-process -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" :TMessagesProj_AppStandalone:assembleAfatStandalone
+          # ARM64 is already selected via abiFilters. IDE-only ABI targeting implies testOnly.
+          bash gradlew --no-daemon --max-workers=2 -Pandroid.injected.testOnly=false -Pkotlin.compiler.execution.strategy=in-process -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" :TMessagesProj_AppStandalone:assembleAfatStandalone
           python3 - <<'APK'
           from pathlib import Path
           import os, re, json, zipfile, shutil, subprocess
@@ -638,6 +639,19 @@ jobs:
               for item in meta.get("elements", []):
                   if item.get("outputFile"):
                       outputs.add((base/item["outputFile"]).resolve())
+          def require_installable(badging, manifest):
+              if not re.search(r'(?m)^\s*E: application(?:\s|\()', manifest):
+                  raise SystemExit("Unable to read application manifest")
+              for line in badging.splitlines():
+                  if line.strip().startswith("testOnly="):
+                      flag = line.split("=",1)[1].strip(" '\"").lower()
+                      if flag not in ("false","0","0x0","0x00000000"):
+                          raise SystemExit("INSTALL_FAILED_TEST_ONLY: refusing to publish a test APK")
+              for line in manifest.splitlines():
+                  if re.search(r':testOnly(?:\(|=)', line):
+                      flag = line.split("=",1)[-1].split()[0].lower()
+                      if flag not in ("false","0","0x0","0x00000000"):
+                          raise SystemExit("INSTALL_FAILED_TEST_ONLY: check Gradle flags")
           matches = []
           for p in sorted(files):
               if not p.is_relative_to(root) or not p.is_file():
@@ -668,15 +682,18 @@ jobs:
           selected = [p for rank,p in matches if rank == best]
           if len(selected) != 1:
               raise SystemExit("Ambiguous APK outputs: " + str(selected))
-          print("Packaging:", selected[0].relative_to(root))
+          def dump(*args):
+              return subprocess.check_output([tools/"aapt2","dump",*args,selected[0]],text=True,errors="replace")
+          require_installable(dump("badging"), dump("xmltree","--file","AndroidManifest.xml"))
+          print("Verified non-test package:", selected[0].relative_to(root))
           shutil.copyfile(selected[0],root.parent/"Luma-arm64.apk")
           APK
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose ../Luma-arm64.apk
           unzip -Z1 ../Luma-arm64.apk | grep '^lib/arm64-v8a/.*\.so$' > /dev/null
       - uses: actions/upload-artifact@v7
         with:
-          name: Luma-Android
           path: Luma-arm64.apk
+          archive: false
           if-no-files-found: error
   ios:
     if: inputs.platform != 'android' && inputs.platform != 'server'
@@ -882,6 +899,165 @@ jobs:
           
           ios()
           PY
+      - name: Support iOS installations without an App Group
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          python3 - <<'LAUNCH'
+          import os
+          from pathlib import Path
+          delegate = Path("submodules/TelegramUI/Sources/AppDelegate.swift")
+          passcode = Path("submodules/PasscodeCore/Sources/Passcode.swift")
+          app = delegate.read_text()
+          keys = passcode.read_text()
+          def once(src, anchor, text):
+              if src.count(anchor) != 1:
+                  raise SystemExit("Unexpected iOS source near " + anchor[:70])
+              return src.replace(anchor, text, 1)
+          storage = r'''private func lumaStorageBase(group: URL?, support: URL, defaults: UserDefaults) throws -> (url: URL, local: Bool) {
+              let fm = FileManager.default
+              let fallback = support.appendingPathComponent("LumaData", isDirectory: true)
+              let key = "LumaStorageLocationV1"
+              let current = defaults.string(forKey: key)
+              if current == "group" && group == nil {
+                  // Do not create a second, empty database after a signing change.
+                  throw CocoaError(.fileReadNoPermission)
+              }
+              if let shared = group, current != "private", !fm.fileExists(atPath: fallback.path) {
+                  defaults.set("group", forKey: key)
+                  return (shared, false)
+              }
+              try fm.createDirectory(at: fallback, withIntermediateDirectories: true, attributes: nil)
+              defaults.set("private", forKey: key)
+              return (fallback, true)
+          }
+          '''
+          marker = '@objc(AppDelegate) class AppDelegate:'
+          app = once(app, marker, storage + '\n' + marker)
+          anchor = '    @objc var window: UIWindow?'
+          app = once(app, anchor, anchor + r'''
+              private var lumaUsesPrivateStorage = false
+              private var lumaLaunchLabel: UILabel?
+              private var lumaLaunchStage: String? = "L1"
+
+              private func lumaDidOpen() {
+                  self.lumaLaunchStage = nil
+                  self.lumaLaunchLabel?.removeFromSuperview()
+                  self.lumaLaunchLabel = nil
+              }
+
+              private func lumaShowLaunchIssue() {
+                  guard let stage = self.lumaLaunchStage, let window = self.window, self.lumaLaunchLabel == nil else { return }
+                  let label = UILabel()
+                  label.numberOfLines = 0
+                  label.textAlignment = .center
+                  label.textColor = .white
+                  label.backgroundColor = UIColor(white: 0.12, alpha: 0.96)
+                  label.font = UIFont.preferredFont(forTextStyle: .body)
+                  label.layer.cornerRadius = 16
+                  label.clipsToBounds = true
+                  label.isUserInteractionEnabled = false
+                  switch stage {
+                  case "L1":
+                      label.text = "Luma · L1\nХранилище недоступно. Проверьте свободное место и подпись приложения."
+                  case "L2":
+                      label.text = "Luma · L2\nНе удалось настроить защищённое хранилище."
+                  case "L3":
+                      label.text = "Luma · L3\nЗапуск локальной базы занимает больше времени, чем обычно."
+                  default:
+                      label.text = "Luma · L4\nОжидаем готовности экрана входа или чатов."
+                  }
+                  window.addSubview(label)
+                  label.translatesAutoresizingMaskIntoConstraints = false
+                  NSLayoutConstraint.activate([
+                      label.centerXAnchor.constraint(equalTo: window.centerXAnchor),
+                      label.centerYAnchor.constraint(equalTo: window.centerYAnchor),
+                      label.widthAnchor.constraint(equalTo: window.widthAnchor, multiplier: 0.82),
+                      label.heightAnchor.constraint(greaterThanOrEqualToConstant: 160)
+                  ])
+                  self.lumaLaunchLabel = label
+              }
+          ''')
+          old = '''        try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService), privateAccessGroup: {
+                      BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
+                  })
+                  let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)'''
+          new = '''        let appGroupUrl: URL
+                  do {
+                      let fm = FileManager.default
+                      let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                      let group = fm.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+                      let base = try lumaStorageBase(group: group, support: support, defaults: .standard)
+                      appGroupUrl = base.url
+                      self.lumaUsesPrivateStorage = base.local
+                  } catch {
+                      self.lumaLaunchStage = "L1"
+                      return true
+                  }
+                  do {
+                      try PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService, keychainScope: self.lumaUsesPrivateStorage ? "luma.local.v1" : nil), privateAccessGroup: {
+                          BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
+                      })
+                  } catch {
+                      self.lumaLaunchStage = "L2"
+                      return true
+                  }
+                  self.lumaLaunchStage = "L3"'''
+          app = once(app, old, new)
+          app = once(app, '''        guard let appGroupUrl = maybeAppGroupUrl else {
+                      self.mainWindow?.presentNative(UIAlertController(title: nil, message: "Error 2", preferredStyle: .alert))
+                      return true
+                  }''', '')
+          app = once(app, '        configuration.sharedContainerIdentifier = appGroupName',
+                     '        if !self.lumaUsesPrivateStorage {\n            configuration.sharedContainerIdentifier = appGroupName\n        }')
+          marker = '        self.window?.makeKeyAndVisible()'
+          app = once(app, marker, marker + '''
+                  let showImmediately = self.lumaLaunchStage == "L1" || self.lumaLaunchStage == "L2"
+                  DispatchQueue.main.asyncAfter(deadline: .now() + (showImmediately ? 0.0 : 15.0)) { [weak self] in
+                      self?.lumaShowLaunchIssue()
+                  }''')
+          for line in ['self.mainWindow.viewController = context.rootController', 'self.mainWindow.present(context.rootController, on: .root)']:
+              app = once(app, line, 'self.lumaDidOpen()\n                    ' + line)
+          marker = '        self.authContext.set(self.sharedContextPromise.get()'
+          app = once(app, marker, '        if self.lumaLaunchStage != nil { self.lumaLaunchStage = "L4" }\n' + marker)
+          # This build has no extensions. Use the existing, validated private keychain
+          # access group for local installations, without changing passcode enforcement.
+          keys = once(keys, 'try account.hasPrefix("biometric.") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup()',
+                      'try (account.hasPrefix("biometric.") || self.environment.keychainScope == "luma.local.v1") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup()')
+          delegate.write_text(app)
+          passcode.write_text(keys)
+          test = r'''
+          let fm = FileManager.default
+          let token = "luma-test-" + UUID().uuidString
+          let root = fm.temporaryDirectory.appendingPathComponent(token, isDirectory: true)
+          let prefs = UserDefaults(suiteName: token)!
+          defer {
+              try? fm.removeItem(at: root)
+              prefs.removePersistentDomain(forName: token)
+          }
+          let shared = root.appendingPathComponent("shared")
+          try fm.createDirectory(at: shared, withIntermediateDirectories: true, attributes: nil)
+          let first = try lumaStorageBase(group: nil, support: root, defaults: prefs)
+          precondition(first.local && fm.isWritableFile(atPath: first.url.path))
+          let next = try lumaStorageBase(group: shared, support: root, defaults: prefs)
+          precondition(next.url == first.url && next.local)
+          prefs.removePersistentDomain(forName: token)
+          let other = root.appendingPathComponent("other")
+          let normal = try lumaStorageBase(group: shared, support: other, defaults: prefs)
+          precondition(!normal.local && normal.url == shared)
+          do {
+              _ = try lumaStorageBase(group: nil, support: other, defaults: prefs)
+              fatalError("Missing previous shared data must not start a new database")
+          } catch let error as CocoaError {
+              precondition(error.code == .fileReadNoPermission)
+          }
+          print("Luma storage fallback OK")
+          '''
+          Path(os.environ["RUNNER_TEMP"],"luma-storage.swift").write_text("import Foundation\n" + storage + test)
+          LAUNCH
+          xcrun --sdk macosx swift "$RUNNER_TEMP/luma-storage.swift"
+          xcrun --sdk iphoneos swiftc -frontend -parse submodules/TelegramUI/Sources/AppDelegate.swift
+          xcrun --sdk iphoneos swiftc -frontend -parse submodules/PasscodeCore/Sources/Passcode.swift
       - name: Configure unsigned device packaging for Luma
         working-directory: ios
         run: |
