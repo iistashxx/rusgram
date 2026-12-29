@@ -1031,6 +1031,104 @@ jobs:
           for source in ios/submodules/AuthorizationUI/Sources/AuthorizationSequence{,PhoneEntry}Controller.swift ios/submodules/TelegramCore/Sources/Authorization.swift ios/submodules/PhoneInputNode/Sources/PhoneInputNode.swift; do
             xcrun --sdk iphoneos swiftc -frontend -parse "$source"
           done
+      - name: Luma iOS v9 · match GramSrv TL layer 229
+        run: |
+          set -euo pipefail
+          python3 - <<'LUMALAYER'
+          from pathlib import Path
+          import re, hashlib
+          modules = Path("ios/submodules")
+          core = modules / "TelegramCore/Sources"
+          wire = core / "State/Serialization.swift"
+          scheme = modules / "TelegramApi/swift_scheme.tl"
+          mt = (modules / "MtProtoKit/Sources/MTRequestMessageService.m").read_text()
+          network = (core / "Network/Network.swift").read_text()
+          if '[_serialization currentLayer]' not in mt or 'serialization.currentLayer()' not in network:
+              raise RuntimeError("Check both MTProto initialization paths")
+          def patch(path, before, after):
+              s = path.read_text()
+              if s.count(before) != 1:
+                  raise RuntimeError(f"Changed patch context in {path}: {before[:48]}")
+              path.write_text(s.replace(before,after))
+          # Both initConnection wrapping and the environment use this method.
+          patch(wire, 'public func currentLayer() -> UInt {\n        return 233\n    }',
+                      'public func currentLayer() -> UInt {\n        return 229\n    }')
+          # Pinned reference: iamxvbaba/td v1.3.2, _schema/layers/layer-229.tl.
+          # These methods and result layouts must agree byte for byte.
+          same = {
+              'auth.sendCode': ('a677244f', 'f482dedbaecd01b4bc416f52580bbb9d676d32d29eb0f3f33d638e8520bee575'),
+              'auth.sentCode': ('5e002502', 'be69c2d934296721196cf855f7eae426f4550bbb20e842b69082ea9d54d6d923'),
+              'auth.sentCodeTypeApp': ('3dbb5986', '4d5aa62bcedfe7ca1355d87637ad8555a45761736f599d3d985906f53d0feec7'),
+              'auth.sentCodeTypeSms': ('c000bba2', '4d5aa62bcedfe7ca1355d87637ad8555a45761736f599d3d985906f53d0feec7'),
+              'auth.signUp': ('aac7b717', '61c71055a4603ed3856f5d27f67ca03b747b0d189a2814c939b4b005d9a2b6a4'),
+              'auth.signIn': ('8d52a951', '265a6195cbc1cf80d389ba940a586387f1b9eff7afdfe3ff4f929eb43f4b839e'),
+              'auth.authorization': ('2ea2c0d4', '44ab32f000b79dac1334949ba435b798774aa83b14d0abb6c1ab6fabc4662673'),
+              'auth.authorizationSignUpRequired': ('44747e9a', '517c75592c4178335b1503b720cfbe2661c3a048f3966a746b30f6eb7e2370f2'),
+              'codeSettings': ('ad253d78', '9cab2132846128f03ec8d34c8c4a2fd21562c822d211e62970706bea17efdcac'),
+              'initConnection': ('c1cd5ea9', '30ffb88ab0c1a8309ec43af6232eabaab45b3f7be9925857394f306895eaf99d'),
+              'invokeWithLayer': ('da9b0d0d', 'ee5164f9c75560b737a3c76d60e66a1d8f5be4ed1e4a9d966077c1e68922d610'),
+              'help.getConfig': ('c4f9186b', 'cf1595072255c9da9055e6dba13cb5b500f8e53902c458b33a858e4f195a30c7'),
+              'config': ('cc1a241e', 'dbe57fa2934b2541572eb1f69f7c2376113b4312aea8f8f8f84075e60a9e5b96'),
+              'starGift': ('313a9547', '233e8d297bd282f80c2573c75616d6bbbc2a1c2fef26f94ff3a6e926a1722072'),
+              'payments.getStarGifts': ('c4563590', '4c0597c61dab550006b4babb5dd922b3524e52be52aec3e16697a8fe42bdd5ca'),
+              'payments.starGifts': ('2ed82995', 'be45b74fbc88117f5ed87b3a97eea50afbe49d6027b30a115f6564c28c06e444'),
+              'messageActionStarGift': ('ea2c31d3', 'd6ab3d153fa2a62679e74b2166ab9d17fe5c73d68a0199819eee0d59d3ad499c'),
+              'payments.sendStarsForm': ('7998c914', '7af1d81153d153f5657165d98716ddb2ba01f7d36860d58656f8298530279449'),
+              'payments.paymentResult': ('4e5f810d', 'f1cf86849ffbdf049b849116f1bc9a668eb903cab53a12246bf261664c583e1b'),
+          }
+          # Each changed type below gained only optional fields. Keep Swift field
+          # accessors. The server never sets those flags on a layer-229 response.
+          delta = {
+              'channel': ('7ad15240', 'd49f34c6', ['in_news:flags2.21?true', 'forum_sidebar:flags2.23?true', 'pinned_msg_id:flags2.22?int'], '195c974259c87cd01698c5ac1fa226c409500e8423c3bd08b05dedfb6649dbaa'),
+              'channelFull': ('c4c4dd40', 'a04e8d3a', ['share_theme:flags2.25?ShareTheme'], '15e7bb383de3ed1aae8fbee73580076f4b11a1f1c36e66907df74567e92382f3'),
+              'userFull': ('b90c2afd', '6cbe645', ['wallet_card:flags2.19?wallet.Card', 'share_theme:flags2.27?ShareTheme'], '628e7681624132cbb59d5cfdf19e6a95d68196625cb49722eb5513307854110a'),
+              'messageReplyHeader': ('ddb5ab75', '1b97dd66', ['quote_rich:flags.14?Vector<RichText>'], '9b953479989cbc98337be02148590f518261eeb0aae309bd1cb135d997e9e995'),
+              'inputReplyToMessage': ('75c1ad70', '3bd4b7c2', ['quote_rich:flags.8?Vector<RichText>'], 'd92cedbb528bd66990968d5171f27930ca814b69c74e4213bc34cdcf303afd91'),
+              'urlAuthResultRequest': ('bdca6167', '3cd623ec', ['request_wallet:flags.8?true', 'tc_session_id:flags.9?long', 'tc_client_id:flags.10?string'], '447cf40c1ff18bf2b773b9506d2f63c41cd4ca25ce92d156cb79179637c4e430'),
+          }
+          def parse(src):
+              return {m[1]:(m[2],m[3]) for m in re.finditer(r'^([\w.]+)#([0-9a-f]+)(.*);',src,re.M)}
+          def digest(fields):
+              return hashlib.sha256(' '.join(fields).encode()).hexdigest()
+          src = scheme.read_text()
+          tl = parse(src)
+          for name,(wire_id,layout) in same.items():
+              signature,body = tl[name]
+              if signature != wire_id or digest(body.split()) != layout:
+                  raise RuntimeError(f"Unexpected login or payment schema for {name}")
+          for name,(current,expected,extensions,layout) in delta.items():
+              signature,body = tl[name]
+              fields=body.split()
+              if signature != current or any(x not in fields or ':flags' not in x for x in extensions):
+                  raise RuntimeError(f"Unexpected optional fields on {name}")
+              if digest([x for x in fields if x not in extensions]) != layout:
+                  raise RuntimeError(f"Incompatible required fields on {name}")
+              src,n = re.subn(r'^'+re.escape(name)+'#'+current+r'(?=\s)',name+'#'+expected,src,flags=re.M)
+              if n!=1: raise RuntimeError(name)
+          schema_ids = [int(sig,16) for sig,_ in parse(src).values()]
+          if len(schema_ids)!=len(set(schema_ids)):
+              raise RuntimeError('Duplicate TL constructor')
+          scheme.write_text(src)
+          # quote_rich is not part of layer 229. Use text/entities where available.
+          reply = core / 'ApiUtils/ReplyQuoteApi.swift'
+          patch(reply, '''    if let richText = quote.richText {
+                  result.flags |= 1 << 8
+                  result.rich = richText.map { $0.apiRichText() }
+              } else {''','''    if quote.richText != nil && quote.text.isEmpty { return result }
+              do {''')
+          # Reserve the navigation bar for the random-number button on short displays.
+          phone = modules / 'AuthorizationUI/Sources/AuthorizationSequencePhoneEntryControllerNode.swift'
+          patch(phone,'        insets.top = layout.statusBarHeight ?? 20.0\n        if let inputHeight',
+                      '        insets.top = max(navigationBarHeight, layout.statusBarHeight ?? 20.0)\n        if let inputHeight')
+          patch(modules / 'AuthorizationUI/Sources/AuthorizationSequencePhoneEntryController.swift',
+                'lumaRandom.setTitle("Случайный +7 000", for: .normal)',
+                'lumaRandom.setTitle("Случайный +7 000", for: .normal)\n        lumaRandom.accessibilityIdentifier = "Luma.Phone.Random.TL229"')
+          print(f"Luma iOS v9: layer 229, checked {len(same)} layouts and adapted {len(delta)} constructors")
+          LUMALAYER
+          xcrun --sdk iphoneos swiftc -frontend -parse \
+            ios/submodules/TelegramCore/Sources/State/Serialization.swift \
+            ios/submodules/TelegramCore/Sources/ApiUtils/ReplyQuoteApi.swift \
+            ios/submodules/AuthorizationUI/Sources/AuthorizationSequencePhoneEntryControllerNode.swift
       - name: Support iOS installations without an App Group
         working-directory: ios
         run: |
@@ -1269,11 +1367,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 -u build-system/Make/Make.py --overrideXcodeVersion --cacheDir "$HOME/.cache/luma-bazel" build --configurationPath build-system/owpengram-configuration.json --xcodeManagedCodesigning --buildNumber="$GITHUB_RUN_NUMBER" --configuration="$CONFIGURATION"
-          cp bazel-bin/Telegram/Telegram.ipa ../Luma-unsigned.ipa
-          unzip -tq ../Luma-unsigned.ipa
+          cp bazel-bin/Telegram/Telegram.ipa ../Luma-v9-TL229-unsigned.ipa
+          unzip -tq ../Luma-v9-TL229-unsigned.ipa
           python3 - <<'PY'
           import zipfile,plistlib
-          z=zipfile.ZipFile('../Luma-unsigned.ipa')
+          z=zipfile.ZipFile('../Luma-v9-TL229-unsigned.ipa')
           app='Payload/Telegram.app/'
           p=plistlib.loads(z.read(app+'Info.plist'))
           assert p['CFBundleIdentifier']=='org.lumaprivate.messenger'
@@ -1285,8 +1383,8 @@ jobs:
           PY
       - uses: actions/upload-artifact@v7
         with:
-          name: Luma-iOS
-          path: Luma-unsigned.ipa
+          name: Luma-iOS-v9-TL229
+          path: Luma-v9-TL229-unsigned.ipa
           compression-level: 0
           if-no-files-found: error
       - name: Check space for the Bazel cache after compilation
