@@ -899,6 +899,138 @@ jobs:
           
           ios()
           PY
+      - name: Luma iOS · private phone login and error codes
+        run: |
+          set -euo pipefail
+          python3 - <<'LUMAIOS'
+          from pathlib import Path
+          import os
+          def edit(path, old, new, count=1):
+              src = path.read_text()
+              if src.count(old) != count:
+                  raise RuntimeError(f'{path}: unexpected count for {old[:50]}: {src.count(old)}')
+              path.write_text(src.replace(old, new))
+          ui = Path('ios/submodules/AuthorizationUI/Sources')
+          phone = ui / 'AuthorizationSequencePhoneEntryController.swift'
+          flow = ui / 'AuthorizationSequenceController.swift'
+          core = Path('ios/submodules/TelegramCore/Sources/Authorization.swift')
+          node = Path('ios/submodules/PhoneInputNode/Sources/PhoneInputNode.swift')
+          # Do not interpret the reserved prefix as a country code or reformat it as a real subscriber.
+          edit(node, '        var realRegionPrefix: String', '''        let lumaDigits = cleanPhoneNumber(inputText)
+                  let lumaAlias = lumaDigits.hasPrefix("+7000") || lumaDigits.hasPrefix("+77000")
+                  if lumaAlias {
+                      regionPrefix = "+7"
+                      text = lumaDigits
+                  }
+                  var realRegionPrefix: String''')
+          edit(node, 'if let mask = self.mask {\n            numberText = formatPhoneNumberToMask', 'if !lumaAlias, let mask = self.mask {\n            numberText = formatPhoneNumberToMask')
+          helper = r'''private func lumaPhoneDigits(_ raw: String) -> String? {
+              let value = raw.filter { $0 >= "0" && $0 <= "9" }
+              // A full pasted number can follow the existing +7 field.
+              if value.count == 12 && value.hasPrefix("77000") { return String(value.dropFirst()) }
+              if value.count == 11 && value.hasPrefix("7000") { return value }
+              return nil
+          }
+          '''
+          test = helper.replace("private func", "func") + r'''
+          precondition(lumaPhoneDigits("+7 000 001-23-45") == "70000012345")
+          precondition(lumaPhoneDigits("+770001234567") == "70001234567")
+          precondition(lumaPhoneDigits("+70000000000") == "70000000000")
+          precondition(lumaPhoneDigits("70009999999") == "70009999999")
+          precondition(lumaPhoneDigits("7000123456") == nil)
+          precondition(lumaPhoneDigits("700012345678") == nil)
+          precondition(lumaPhoneDigits("79991234567") == nil)
+          '''
+          (Path(os.environ['RUNNER_TEMP'])/'luma-login.swift').write_text(test)
+          phone.write_text(phone.read_text() + '\n' + helper)
+          edit(phone, '        self.loadAndPresentPasskey(force: false)', '''        if self.account.flatMap({ OwpengramServers.server(accountBasePath: $0.basePath) })?.id != "luma-private-dc2" {
+                      self.loadAndPresentPasskey(force: false)
+                  }''')
+          edit(phone, '        guard self.confirmationController == nil else {\n            return\n        }\n        let (_, _, number)', '        guard self.confirmationController == nil, !self.inProgress else {\n            return\n        }\n        let (_, _, number)')
+          edit(phone,'            let logInNumber = cleanPhoneNumber(self.controllerNode.currentNumber, removePlus: true)', '''            let raw = self.controllerNode.currentNumber
+                      let requestNumber: String
+                      if let digits = lumaPhoneDigits(raw) {
+                          requestNumber = digits
+                          if cleanPhoneNumber(raw, removePlus: true) != digits {
+                              self.updateData(countryCode: 7, countryName: nil, number: String(digits.dropFirst()))
+                          }
+                      } else {
+                          let digits = cleanPhoneNumber(raw, removePlus: true)
+                          guard !digits.hasPrefix("7000"), !digits.hasPrefix("77000"), digits.count >= 7, digits.count <= 15 else {
+                              self.present(textAlertController(sharedContext: self.sharedContext, title: "Номер Luma", text: "После +7 введи 000 и ещё 7 цифр или выбери случайный номер.", actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
+                              return
+                          }
+                          // Keep existing non-virtual accounts reachable. The server enforces registration rules.
+                          requestNumber = digits
+                      }
+                      let logInNumber = requestNumber''')
+          edit(phone,'strongSelf.loginWithNumber?(strongSelf.controllerNode.currentNumber, strongSelf.controllerNode.syncContacts)', 'guard !strongSelf.inProgress else { return }\n                        strongSelf.loginWithNumber?(requestNumber, strongSelf.controllerNode.syncContacts)',2)
+          edit(flow,'countryCode: AuthorizationSequenceCountrySelectionController.defaultCountryCode(), number: ""','countryCode: 7, number: ""',3)
+          edit(flow,'let countryCode = AuthorizationSequenceCountrySelectionController.defaultCountryCode()', 'let countryCode: Int32 = 7',7)
+          src = flow.read_text()
+          start = src.index('controller?.inProgress = true',src.index('controller.loginWithNumber ='))
+          end = src.index('let disableAuthTokens',start)
+          flow.write_text(src[:start]+'''guard let target = OwpengramServers.server(accountBasePath: self.account.basePath),
+                            target.id == OwpengramServers.luma.id, target.host == OwpengramServers.luma.host,
+                            target.port == OwpengramServers.luma.port,
+                            target.effectiveRsaPublicKey == OwpengramServers.luma.effectiveRsaPublicKey else {
+                          controller?.dismissConfirmation()
+                          self.owpengramStartAuth(server: OwpengramServers.luma)
+                          return
+                      }
+                      controller?.inProgress = true
+                      '''+src[end:])
+          src = flow.read_text()
+          a = src.index('let disableAuthTokens',src.index('controller.loginWithNumber ='))
+          b = src.index('let _ = (authorizationPushConfiguration',a)
+          flow.write_text(src[:a]+'''let disableAuthTokens = true
+                          let authorizationPushConfiguration = Signal<AuthorizationCodePushNotificationConfiguration?, NoError>.single(nil)
+                          '''+src[b:])
+          # Only use this build's private login. Never forward private numbers to support email.
+          src = flow.read_text()
+          a = src.index('switch error {',src.index('let text: String',src.index('controller.loginWithNumber =')))
+          b = src.index('(controller.navigationController as? NavigationController)?.presentOverlay',a)
+          flow.write_text(src[:a]+r'''switch error {
+                                          case .invalidPhoneNumber:
+                                              text = "Luma · PHONE_NUMBER_INVALID\nДля регистрации нужен +7 000 и ещё 7 цифр. Можно нажать «Случайный +7 000»."
+                                          case .phoneBanned:
+                                              text = "Luma · PHONE_NUMBER_BANNED\nЭтот номер заблокирован."
+                                          case .timeout:
+                                              text = "Luma · TIMEOUT\nСервер не ответил. Проверь подключение к интернету."
+                                          case .appOutdated:
+                                              text = "Luma · UPDATE_APP_TO_LOGIN\nНужна новая версия приложения."
+                                          case .phoneLimitExceeded, .limitExceeded:
+                                              text = "Luma · FLOOD_WAIT\nСлишком много попыток. Попробуй позже."
+                                          case let .generic(info):
+                                              if let (code, reason) = info {
+                                                  let clean = reason.range(of: "^[A-Z_]{2,48}$", options: .regularExpression) != nil ? reason : "RPC_ERROR"
+                                                  text = "Luma · sendCode · \(code) · \(clean)\nНе удалось запросить вход."
+                                              } else {
+                                                  text = "Luma · sendCode · NO_RESPONSE\nНе удалось получить ответ для входа."
+                                              }
+                                          }
+                                          actions.append(TextAlertAction(type: .defaultAction, title: strongSelf.presentationData.strings.Common_OK, action: {}))
+                                          '''+src[b:])
+          src = core.read_text()
+          start=src.index('    var cloudValue:',src.index('public func sendAuthorizationCode('))
+          end=src.index('        enum SendCodeResult',start)
+          # No iCloud, Firebase, missed call or logout token negotiation on the private endpoint.
+          core.write_text(src[:start]+'''    guard OwpengramServers.server(accountBasePath: account.basePath)?.id == OwpengramServers.luma.id else {
+                  return .fail(.generic(info: (400, "LUMA_SERVER_BINDING")))
+              }
+              return (Signal<[Data], NoError>.single([]))
+              |> castError(AuthorizationCodeRequestError.self)
+              |> mapToSignal { _ -> Signal<SendAuthorizationCodeResult, AuthorizationCodeRequestError> in
+                  let sendCode = Api.functions.auth.sendCode(phoneNumber: phoneNumber, apiId: apiId, apiHash: apiHash, settings: .codeSettings(.init(flags: 0, logoutTokens: nil, token: nil, appSandbox: nil)))
+
+          '''+src[end:])
+          edit(core, 'case .sentCodePaymentRequired:\n                        return .never()', 'case .sentCodePaymentRequired:\n                        return .fail(.generic(info: (400, "UNEXPECTED_PAYMENT_REQUIRED")))')
+          edit(core,'if phoneCodeHash.hasPrefix("luma_new_"), phoneCodeHash.utf8.count == 57,','if phoneCodeHash.range(of: "^luma_new_[0-9a-f]{48}$", options: .regularExpression) != nil,')
+          LUMAIOS
+          xcrun swift "$RUNNER_TEMP/luma-login.swift"
+          for source in ios/submodules/AuthorizationUI/Sources/AuthorizationSequence{,PhoneEntry}Controller.swift ios/submodules/TelegramCore/Sources/Authorization.swift ios/submodules/PhoneInputNode/Sources/PhoneInputNode.swift; do
+            xcrun --sdk iphoneos swiftc -frontend -parse "$source"
+          done
       - name: Support iOS installations without an App Group
         working-directory: ios
         run: |
