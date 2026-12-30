@@ -1,0 +1,1912 @@
+name: Luma v10.1 - IPA Rust fix
+on:
+  push:
+    branches: [luma-ios-rust-fix]
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Платформа (both — IPA и APK, all — ещё и сервер)'
+        type: choice
+        options: [all, server, android, ios, both]
+        default: both
+        required: true
+      ios_runner:
+        description: 'Mac для iOS (macos-26-intel использован в успешной сборке Luma)'
+        type: choice
+        options: [xcode-27, macos-26, macos-26-intel, macos-15, macos-15-intel, macos-latest]
+        default: macos-26-intel
+        required: true
+      ios_mode:
+        description: 'Сборка IPA (fast для тестов, release для распространения после подписи)'
+        type: choice
+        options: [fast, release]
+        default: fast
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  server:
+    if: inputs.platform == 'server' || inputs.platform == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 127.0.0.1:16379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s
+          --health-timeout 3s --health-retries 15
+    env:
+      GOMAXPROCS: '2'
+      GOMEMLIMIT: '4GiB'
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: iamxvbaba/gramsrv
+          ref: c70961bcdd5ef13f7dfa1e66f46d99e4f1b8e003
+          path: server
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Configure GramSrv and prepare Ubuntu installer
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          def replace1(t, old, new):
+              if t.count(old)!=1:
+                  raise ValueError(f'expected exactly one anchor: {old[:90]!r}, got {t.count(old)}')
+              return t.replace(old,new)
+          def put(p,t):
+              Path(p).write_bytes(t.encode())
+          def change(p,old,new):
+              put(p,replace1(Path(p).read_text(encoding="utf-8"),old,new))
+          
+          Path('out').mkdir(exist_ok=True)
+          put('virtual.go',r'''package auth
+          
+          import (
+              "context"
+              "crypto/rand"
+              "fmt"
+              "math/big"
+              "os"
+              "strings"
+              "sync"
+              "time"
+          
+              "telesrv/internal/domain"
+              "telesrv/internal/store"
+          )
+          
+          const lumaRegistration = "luma_new_"
+          const lumaLogin = "luma_login_"
+          
+          func LumaEnabled() bool { return os.Getenv("LUMA_VIRTUAL_SIGNUP") == "1" }
+          
+          var lumaSignupMu sync.Mutex
+          
+          type lumaKey struct{}
+          
+          func WithLumaDevice(ctx context.Context, id [8]byte) context.Context {
+              return context.WithValue(ctx, lumaKey{}, id)
+          }
+          
+          // A registration ticket identifies a fresh private alias, never a telephone
+          // subscriber. Existing accounts keep their normal owner checks and 2FA.
+          func lumaAlias(phone string) bool {
+              return len(phone) == 11 && strings.HasPrefix(phone, "7000") && domain.PhoneDigits(phone) == phone
+          }
+          
+          func (s *Service) newLumaTicket(ctx context.Context, phone string) (string, error) {
+              id, ok := ctx.Value(lumaKey{}).([8]byte)
+              if !ok || id == ([8]byte{}) || !lumaAlias(phone) {
+                  return "", ErrPhoneNumberInvalid
+              }
+              if _, exists, err := s.auths.ByAuthKey(ctx, id); err != nil {
+                  return "", err
+              } else if exists {
+                  return "", ErrCodeInvalid
+              }
+              nonce, err := randomHex(24)
+              if err != nil { return "", err }
+              hash := lumaRegistration + nonce
+              // Dedicated, one-use registration state. No OTP exists for a new alias.
+              rec := store.PhoneCode{Version: store.PhoneCodeVersionCurrent,
+                  Phone: phone, AuthKeyID: id, Channel: codeChannelPhone,
+                  SignUpVerified: true, MaxAttempts: s.codeMaxAttempts}
+              if err := s.codes.Set(ctx, hash, rec, min(5*time.Minute, s.codeTTL)); err != nil {
+                  return "", err
+              }
+              if err := s.ensureIssuedOwnerAfterSet(ctx, hash, rec); err != nil { return "", err }
+              return hash, nil
+          }
+          
+          func lumaTicketMatches(hash, phone string, device [8]byte, rec store.PhoneCode) bool {
+              return strings.HasPrefix(hash, lumaRegistration) && len(hash)==len(lumaRegistration)+48 &&
+                  lumaAlias(phone) && rec.Phone == phone && rec.AuthKeyID == device && device != ([8]byte{}) &&
+                  rec.SignUpVerified && rec.IssuedUserID == 0 && rec.Purpose == "" && rec.Code == ""
+          }
+          
+          func lumaOTP() (string, error) {
+              n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+              if err != nil { return "", err }
+              return fmt.Sprintf("%06d", n.Int64()), nil
+          }
+          ''')
+          put('virtual_test.go',r'''package auth
+          
+          import (
+              "context"
+              "strings"
+              "testing"
+              "os"
+              "github.com/redis/go-redis/v9"
+              "telesrv/internal/store/redisstore"
+              "time"
+              "telesrv/internal/domain"
+              "telesrv/internal/store"
+              "telesrv/internal/store/memory"
+          )
+          
+          func TestLumaRegistrationAndLogin(t *testing.T) {
+              testLumaFlow(t,memory.NewCodeStore())
+          }
+          
+          func TestLumaRedis(t *testing.T) {
+              addr:=os.Getenv("LUMA_TEST_REDIS")
+              if addr=="" {t.Skip("requires disposable Redis")}
+              client:=redis.NewClient(&redis.Options{Addr:addr})
+              defer client.Close()
+              codes:=redisstore.NewCodeStore(client)
+              testLumaFlow(t,codes)
+              svc:=NewService(memory.NewUserStore(),memory.NewAuthorizationStore(),codes,nil,nil,"12345",WithCodeTTL(50*time.Millisecond))
+              a:=domain.Authorization{AuthKeyID:[8]byte{9}}
+              ctx:=WithLumaDevice(context.Background(),a.AuthKeyID)
+              ticket,err:=svc.SendCode(ctx,"70007777777")
+              if err!=nil{t.Fatal(err)}
+              time.Sleep(120*time.Millisecond)
+              if _,_,err:=svc.SignUp(ctx,a,"70007777777",ticket,"Expired","");err==nil{t.Fatal("expired ticket accepted")}
+          }
+          
+          func testLumaFlow(t *testing.T, codes store.CodeStore) {
+              t.Helper()
+              t.Setenv("LUMA_VIRTUAL_SIGNUP","1")
+              ctx := context.Background()
+              d := &captureLoginCodeDelivery{result: domain.LoginCodeDeliveryResult{Created:true}}
+              svc := NewService(memory.NewUserStore(),memory.NewAuthorizationStore(),codes,nil,nil,"12345", WithLoginCodeDelivery(d))
+              a:=domain.Authorization{AuthKeyID:[8]byte{1}}
+              b:=domain.Authorization{AuthKeyID:[8]byte{2}}
+              c:=domain.Authorization{AuthKeyID:[8]byte{3}}
+              x:=WithLumaDevice(ctx,a.AuthKeyID)
+              y:=WithLumaDevice(ctx,b.AuthKeyID)
+              const phone = "70001234567"
+              if _,err:=svc.SendCode(ctx,phone);err==nil{t.Fatal("missing device")}
+              for _,bad:=range []string{"79991234567","15550009301","7000","7000123456a"}{
+                  if _,err:=svc.SendCode(x,bad); err==nil{t.Fatal("invalid alias accepted")}
+              }
+              ticket,err:=svc.SendCode(x,"+7 000 123-45-67")
+              if err!=nil || !strings.HasPrefix(ticket,lumaRegistration) || len(ticket)!=57 {t.Fatalf("new ticket: %v",err)}
+              other,err:=svc.SendCode(y,phone)
+              if err!=nil {t.Fatal(err)}
+              if _,_,_,err:=svc.SignIn(ctx,a,phone,ticket,"");err==nil{t.Fatal("registration used as login")}
+              if _,_,err:=svc.SignUp(ctx,b,phone,ticket,"Wrong","");err==nil{t.Fatal("ticket moved to another device")}
+              if _,_,err:=svc.SignUp(ctx,a,"70001234568",ticket,"Wrong","");err==nil{t.Fatal("ticket moved to another number")}
+              user,_,err:=svc.SignUp(ctx,a,phone,ticket,"First","")
+              if err!=nil || user.ID==0 {t.Fatalf("first registration: %v",err)}
+              if _,_,err:=svc.SignUp(ctx,b,phone,other,"Collision","");err==nil {t.Fatal("occupied alias claimed")}
+              if _,_,err:=svc.SignUp(ctx,a,phone,ticket,"Replay","");err==nil {t.Fatal("replay")}
+              const second="70007654321"
+              h,err:=svc.SendCode(y,second)
+              if err!=nil {t.Fatal(err)}
+              friend,_,err:=svc.SignUp(ctx,b,second,h,"Second","")
+              if err!=nil || user.ID==friend.ID || len(d.requests)!=0 {t.Fatalf("separate accounts: %v",err)}
+              h,err=svc.SendCode(WithLumaDevice(ctx,c.AuthKeyID),phone)
+              if err!=nil || !strings.HasPrefix(h,lumaLogin) || len(d.requests)!=1 {t.Fatalf("login: %v",err)}
+              delivery,ok,err:=svc.CodeDelivery(ctx,h)
+              if err!=nil || !ok || delivery.Length!=6 || delivery.Kind!=domain.AuthCodeDeliveryPhone {t.Fatal("unexpected code transport")}
+              msg:=d.requests[0]
+              if msg.UserID!=user.ID || len(msg.Code)!=6 {t.Fatal("incorrect delivery")}
+              if _,_,err:=svc.SignUp(ctx,c,phone,h,"Existing","");err==nil {t.Fatal("used login as registration")}
+              if _,_,_,err:=svc.SignIn(ctx,c,phone,h,"12345");err==nil {t.Fatal("accepted development code")}
+              got,_,need,err:=svc.SignIn(ctx,c,phone,h,msg.Code)
+              if err!=nil || need || got.ID!=user.ID {t.Fatalf("second device login: %v",err)}
+              if _,_,_,err:=svc.SignIn(ctx,c,phone,h,msg.Code);err==nil {t.Fatal("login code reused")}
+              if err:=codes.Set(ctx,"legacy",store.PhoneCode{Phone:phone,Version:store.PhoneCodeVersionCurrent,Code:"12345",Channel:codeChannelPhone,IssuedUserID:user.ID},time.Minute);err!=nil {t.Fatal(err)}
+              if _,_,_,err:=svc.SignIn(ctx,c,phone,"legacy","12345");err==nil {t.Fatal("old test code accepted")}
+          }
+          
+          func TestLumaCompetingDevices(t *testing.T) {
+              t.Setenv("LUMA_VIRTUAL_SIGNUP","1")
+              svc:=NewService(memory.NewUserStore(),memory.NewAuthorizationStore(),memory.NewCodeStore(),nil,nil,"12345")
+              ctx:=context.Background()
+              const phone="70005123456"
+              start:=make(chan struct{})
+              results:=make(chan error,8)
+              for i:=1;i<=8;i++{
+                  auth:=domain.Authorization{AuthKeyID:[8]byte{byte(i)}}
+                  ticket,err:=svc.SendCode(WithLumaDevice(ctx,auth.AuthKeyID),phone)
+                  if err!=nil {t.Fatal(err)}
+                  go func(){
+                      <-start
+                      _,_,err:=svc.SignUp(ctx,auth,phone,ticket,"Luma","")
+                      results<-err
+                  }()
+              }
+              close(start)
+              successes:=0
+              for i:=0;i<8;i++ {if <-results==nil{successes++}}
+              if successes!=1{t.Fatalf("%d successful claims",successes)}
+          }
+          ''')
+          put('out/install.py',r'''#!/usr/bin/env python3
+          """Install the GitHub-built server over the already running GramSrv Compose service."""
+          import argparse, hashlib, json, os, platform, shutil, subprocess, sys
+          from pathlib import Path
+          src=Path(__file__).resolve().parent
+          root=Path("/opt/gramsrv/deploy/docker")
+          dest=Path("/opt/luma-accounts")
+          container="gramsrv-main-server-1"
+          binary="/usr/local/bin/telesrv"
+          ip="168.113.162.212"
+          def require(ok, why):
+              if not ok: raise SystemExit(why)
+          def capture(*cmd):
+              return subprocess.check_output(cmd,cwd=root,text=True).strip()
+          def inspect():
+              return json.loads(capture("docker","inspect",container))[0]
+          def checkkey():
+              public=capture("docker","exec",container,"openssl","rsa","-in","/var/lib/telesrv/server_rsa.pem","-RSAPublicKey_out")
+              require(public.split()==(src/"luma.pem").read_text().split(),"Ключ сервера отличается от ключа мобильных приложений.")
+          def sha(p):
+              with p.open('rb') as f:
+                  h=hashlib.sha256()
+                  while chunk:=f.read(1024*1024): h.update(chunk)
+              return h.hexdigest()
+          def main():
+              parser=argparse.ArgumentParser()
+              parser.add_argument("--public",action="store_true",help="Слушать внешний TCP 2398. Заранее ограничьте входящие IP в панели хостинга.")
+              args=parser.parse_args()
+              require(os.geteuid()==0 and platform.machine()=="x86_64","Нужны root и Ubuntu x86_64")
+              require(root.is_dir() and (root/".env").is_file(),"Не найден проект GramSrv")
+              digest=sha(src/"telesrv")
+              require(digest==(src/"SHA256SUMS").read_text().split()[0],"Повреждён файл telesrv")
+              old=inspect()
+              labels=old["Config"]["Labels"]
+              require(labels["com.docker.compose.project"]=="gramsrv-main" and labels["com.docker.compose.service"]=="server","Другой проект")
+              require(old["State"].get("Health",{}).get("Status")=="healthy","Сначала проверьте состояние исходного сервера")
+              checkkey()
+              files=[Path(p) for p in labels["com.docker.compose.project.config_files"].split(",")]
+              require(files and all(p.is_absolute() and p.is_file() for p in files),"Не все файлы Compose на месте")
+              base=[p for p in files if p.parent!=dest or p.name.startswith(("catalog-","panel-"))]
+              require(base and base[0].resolve()==(root/"compose.yaml").resolve(),"Проверьте пути Compose")
+              def compose(paths):
+                  cmd=["docker","compose","--env-file",str(root/".env"),"-p","gramsrv-main"]
+                  for p in paths: cmd+=["-f",str(p)]
+                  return cmd
+              dest.mkdir(mode=0o755,exist_ok=True)
+              target=dest/("telesrv-"+digest)
+              if not target.exists():
+                  tmp=target.with_suffix(".tmp")
+                  shutil.copyfile(src/"telesrv",tmp)
+                  tmp.chmod(0o755)
+                  tmp.replace(target)
+              require(sha(target)==digest,"Проверьте серверный файл")
+              env={"LUMA_VIRTUAL_SIGNUP":"1","TELESRV_DEFAULT_COUNTRY_CODE":"RU",
+                   "TELESRV_LISTEN":("0.0.0.0" if args.public else "127.0.0.1")+":2398",
+                   "TELESRV_ADVERTISE_IP":ip if args.public else "127.0.0.1",
+                   "TELESRV_RSA_IDENTITY_MODE":"generated",
+                   }
+              override=dest/("accounts-"+digest[:16]+("-public" if args.public else "-local")+".yaml")
+              body={"services":{"server":{"environment":env,"volumes":[str(target)+":"+binary+":ro"]}}}
+              data=json.dumps(body,indent=2)+"\n"
+              if override.exists():
+                  require(override.read_text()==data,"Файл настроек был изменён вручную")
+              else:
+                  override.write_text(data)
+              cmd=compose(base+[override])
+              cfg=json.loads(capture(*cmd,"config","--format","json"))["services"]["server"]
+              require(cfg.get("network_mode")=="host" and capture("docker","image","inspect","--format","{{.Id}}",cfg["image"])==old["Image"],"Изменился исходный образ или сеть")
+              current=dict(pair.split("=",1) for pair in old["Config"]["Env"])
+              desired=cfg["environment"]
+              require(all(desired.get(k)==v for k,v in env.items()),"Проверьте настройки Luma")
+              require(all(current.get(k)==v for k,v in desired.items() if k not in env),"Изменилась конфигурация GramSrv. Проверьте .env и файлы Compose.")
+              require(desired.get("TELESRV_PHONE_CODE_DELIVERY_PROVIDER","development")=="development","Настроен другой провайдер входа")
+              require(desired["TELESRV_ADMIN_API_ADDR"].startswith("127.0.0.1:") and desired["TELESRV_PUBLIC_LINK_WEB_ADDR"].startswith("127.0.0.1:"),"Проверьте локальные адреса панели")
+              mounts={m["Destination"]:m for m in old["Mounts"] if m["Destination"]!=binary}
+              require("/var/lib/telesrv" in mounts,"Отсутствует хранилище сервера")
+              plan={m["target"]:m for m in cfg["volumes"] if m["target"]!=binary}
+              require(set(plan)==set(mounts),"Изменились подключения данных или языков")
+              for path,m in mounts.items():
+                  spec=plan[path]
+                  require(spec["type"]==m["Type"] and bool(spec.get("read_only"))== (not m["RW"]),"Другой режим диска")
+                  source=spec["source"]
+                  if spec["type"]=="volume":
+                      name=json.loads(capture(*cmd,"config","--format","json"))["volumes"][source]["name"]
+                      require(name==m["Name"],"Изменился том данных")
+                  else:
+                      require(spec["type"]=="bind" and Path(source).resolve()==Path(m["Source"]).resolve() and Path(source).exists(),"Изменился каталог данных")
+              def up(command):
+                  subprocess.run(command+["up","-d","--no-deps","--no-build","--pull","never","--wait","--wait-timeout","180","server"],cwd=root,check=True)
+              try:
+                  up(cmd)
+                  checkkey()
+                  new=inspect()
+                  require("LUMA_VIRTUAL_SIGNUP=1" in new["Config"]["Env"] and any(m["Destination"]==binary and m["Source"]==str(target) and not m["RW"] for m in new["Mounts"]),"Не удалось проверить запуск")
+              except (Exception,SystemExit):
+                  if current.get("TELESRV_LISTEN","").startswith("127.0.0.1:") or current.get("LUMA_VIRTUAL_SIGNUP")=="1":
+                      print("Восстанавливаю предыдущую конфигурацию сервера.")
+                      up(compose(files))
+                  raise
+              print("Luma healthy, TCP",env["TELESRV_LISTEN"])
+              print("Используйте этот набор файлов Compose для последующих обновлений:",*base,override)
+          if __name__=="__main__":
+              main()
+          ''')
+          put('out/luma.pem',r'''-----BEGIN RSA PUBLIC KEY-----
+          MIIBCgKCAQEA2JluL/wk3J/5f1MnSYV9FwgvMWT1moc74K7ctHlQUwS0JAKWyUB0
+          vLHmpjSBHaKBeRxX6OoHEnJzek6ZrqcXeNtG8B48EUAFYMG3kIlE6MmWxd9rMBHH
+          dkalyfr+mCazQJPU5gNIwyBA3szN58JNZX8y269T10Y+IeTd6Oj84/w2G080cPl3
+          mtaM46beJSa43ES6EMHuVh25SLdisbvyST2cXHPypwkAd98K3S1Lfoftr4pqyMT/
+          leH3+lvZdfkTxCn9x/r0oD3CRNQ5T+G1HHjUMt5mJny26idBuk0Gh9wiLT5G0RTD
+          gwcgdtC7Sa+aAqev70v4b8w1wE8ayS5bwwIDAQAB
+          -----END RSA PUBLIC KEY-----
+          ''')
+          def server():
+              p=Path("server/internal/app/auth/service.go")
+              t=p.read_text(encoding="utf-8")
+              before,rest=t.split('func (s *Service) SendCode(',1)
+              send,rest=rest.split('func (s *Service) currentPhoneOwner(',1)
+              send=replace1(send,'\tif s.loginEmailEnabled && s.loginEmails != nil {','''	if LumaEnabled() {
+          		if s.loginEmailEnabled || s.phoneCodeSender != nil {
+          			return "", fmt.Errorf("Luma app delivery requires exclusive configuration")
+          		}
+          		if !found {
+          			return s.newLumaTicket(ctx, phone)
+          		}
+          	}
+          	if s.loginEmailEnabled && s.loginEmails != nil {''')
+              t=before+'func (s *Service) SendCode('+send+'func (s *Service) currentPhoneOwner('+rest
+              t=replace1(t,'\tcode := s.fixedCode\n\tchannel := codeChannelPhone','''	code := s.fixedCode
+          	if LumaEnabled() {
+          		if existingUserID == 0 || s.phoneCodeSender != nil {
+          			return "", ErrCodeInvalid
+          		}
+          		code, err = lumaOTP()
+          		if err != nil { return "", err }
+          		hash = lumaLogin + hash
+          	}
+          	channel := codeChannelPhone''')
+              def in_method(t,name,old,new):
+                  marker='func (s *Service) '+name+'('
+                  pre,tail=t.split(marker,1)
+                  body,tail=tail.split('\n}',1)
+                  return pre+marker+replace1(body,old,new)+'\n}'+tail
+              anchor='	rec, found, err := s.codes.Get(ctx, phoneCodeHash)'
+              t=in_method(t,'resendCode',anchor,'''	if LumaEnabled() && !strings.HasPrefix(phoneCodeHash, lumaLogin) {
+          		return "", ErrCodeInvalid
+          	}
+          '''+anchor)
+              t=in_method(t,'verifyLoginCode',anchor,'''	if strings.HasPrefix(phoneCodeHash, lumaRegistration) || (LumaEnabled() && !strings.HasPrefix(phoneCodeHash, lumaLogin)) {
+          		return store.PhoneCode{}, domain.User{}, false, ErrCodeInvalid
+          	}
+          '''+anchor)
+              anchor='	if rec.Phone != phone || rec.Purpose != "" {'
+              t=in_method(t,'SignUp',anchor,'''	if LumaEnabled() || strings.HasPrefix(phoneCodeHash, lumaRegistration) {
+          		lumaSignupMu.Lock()
+          		defer lumaSignupMu.Unlock()
+          		if !LumaEnabled() || !lumaTicketMatches(phoneCodeHash, phone, auth.AuthKeyID, rec) {
+          			return domain.User{}, domain.Message{}, ErrCodeInvalid
+          		}
+          		if _, bound, err := s.auths.ByAuthKey(ctx, auth.AuthKeyID); err != nil {
+          			return domain.User{}, domain.Message{}, err
+          		} else if bound {
+          			return domain.User{}, domain.Message{}, ErrCodeInvalid
+          		}
+          	}
+          '''+anchor)
+              t=in_method(t,'SignUp','	rec = consumed','''	rec = consumed
+          	if LumaEnabled() && !lumaTicketMatches(phoneCodeHash, phone, auth.AuthKeyID, rec) {
+          		return domain.User{}, domain.Message{}, ErrCodeInvalid
+          	}''')
+              t=in_method(t,'SignUp','	if rec.Channel == codeChannelPhone {','	if rec.Channel == codeChannelPhone && !LumaEnabled() {')
+              put(p,t)
+              p='server/internal/rpc/auth.go'
+              change(p,'	hash, err := r.deps.Auth.SendCode(ctx, req.PhoneNumber)','''	if auth.LumaEnabled() {
+          		ctx = auth.WithLumaDevice(ctx, r.authzFromCtx(ctx).AuthKeyID)
+          	}
+          	hash, err := r.deps.Auth.SendCode(ctx, req.PhoneNumber)''')
+              p='server/internal/rpc/account_phone.go'
+              change(p,'	"context"','	"context"\n	"telesrv/internal/app/auth"')
+              for method in ('onAccountSendChangePhoneCode','onAccountChangePhone'):
+                  line=next(l for l in Path(p).read_text(encoding="utf-8").splitlines() if l.startswith('func (r *Router) '+method+'('))
+                  change(p,line,line+'\n	if auth.LumaEnabled() { return nil, phoneNumberInvalidErr() }')
+              p='server/internal/domain/account.go'
+              old='func NormalizePhone(phone string) string {\n	digits := PhoneDigits(phone)'
+              change(p,old,old+'''
+          	// Luma aliases, canonical even if a phone metadata update changes +7 rules.
+          	if len(digits)==11 && strings.HasPrefix(digits,"7000") { return digits }''')
+              put('server/internal/app/auth/luma.go',Path('virtual.go').read_text(encoding='utf-8'))
+              put('server/internal/app/auth/luma_test.go',Path('virtual_test.go').read_text(encoding='utf-8'))
+          
+          server()
+          PY
+      - name: Check signup and login, then build Linux x86_64
+        working-directory: server
+        run: |
+          set -euo pipefail
+          gofmt -w internal/app/auth/{luma,luma_test,service}.go internal/rpc/{auth,account_phone}.go internal/domain/account.go
+          LUMA_TEST_REDIS=127.0.0.1:16379 go test -count=1 -run '^TestLuma' ./internal/app/auth
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.gitCommit=$(git rev-parse HEAD) -X main.gitTreeState=luma" -o ../out/telesrv ./cmd/telesrv
+          cd ../out
+          sha256sum telesrv > SHA256SUMS
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Luma · Admin and collectible catalog
+        run: |
+          set -euo pipefail
+          cd server
+          node <<'LUMAADMIN'
+          const fs = require("node:fs");
+          const root = "cmd/telesrv-admin/";
+          const pages = root+"web/src/pages/";
+          function edit(file, replacements) {
+            let s = fs.readFileSync(file,"utf8");
+            for(const [a,b] of replacements) {
+              if(s.split(a).length!==2) throw Error(file+": expected one "+a);
+              s=s.replace(a,()=>b);
+            }
+            fs.writeFileSync(file,s);
+          }
+          edit(pages+"AccountsPage.tsx",[
+            ['import { api, errorMessage }','import { ActionButton } from "../components/ActionButton";\nimport { api, errorMessage }'],
+            ['<td>{row.Verified ?', '<td><ActionButton compact tone="warn" disabled={busy || !Number.isSafeInteger(row.ID)} label={row.Verified ? "Снять галочку" : "Выдать галочку"} path="/api/actions/set-verified" payload={() => ({user_id:row.ID,verified:!row.Verified})} onDone={()=>void loadPage(cursor)} /> {row.Verified ?']
+          ]);
+          edit(root+"readstore.go",[
+            ["type StarGiftRow struct {", "type StarGiftRow struct {\n\tOfficialID string"],
+            ["r.document_id, r.source_name, r.source_format,", "r.document_id, r.source_name, r.source_format, COALESCE(r.official_gift_id, 0)::text,"],
+            ["&row.DocumentID, &row.SourceName, &row.SourceFormat,", "&row.DocumentID, &row.SourceName, &row.SourceFormat, &row.OfficialID,"]
+          ]);
+          edit(root+"web/src/types.ts", [["export type StarGiftRow = {","export type StarGiftRow = {\n  OfficialID: string;"]]);
+          edit(pages+"GiftsPage.tsx",[
+            ['import { api, errorMessage }','import { LumaGifts } from "./LumaGifts";\nimport { api, errorMessage }'],
+            ['<div className="metric-row gift-metrics">','<LumaGifts reload={load} />\n      <div className="metric-row gift-metrics">']
+          ]);
+          LUMAADMIN
+          cat > cmd/telesrv-admin/web/src/pages/LumaGifts.tsx <<'LUMAGIFTS'
+          import { useState, useRef } from "react";
+          import { api, errorMessage } from "../api";
+          import type { OfficialStarGiftRow as Source, StarGiftRow as Local } from "../types";
+
+          function norm(s:string) {
+            return String(s || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu,"");
+          }
+          function planGift(src:Source, rows:Local[], all:Source[]) {
+            const key=String(src.source_gift_id);
+            const name=norm(src.title);
+            if (!src.can_upgrade) return null;
+            if (!/^[1-9]\d*$/.test(key) || ![src.model_count,src.pattern_count,src.backdrop_count,Number(src.upgrade_stars)].every(n=>Number.isSafeInteger(n) && n>0) || src.animation_validated===false)
+              throw Error("Нет полного набора атрибутов или цены улучшения");
+            const source=rows.filter(g=>g.SourceName==="gift_"+key+".tgs" || g.SourceName===key+".tgs" || g.OfficialID===key);
+            const byName=rows.filter(g=>name && norm(g.Title)===name);
+            if (source.length>1 || (!source.length && byName.length) || !name || all.filter(g=>norm(g.title)===name).length!==1)
+              throw Error("Неоднозначное совпадение. Проверьте источник вручную");
+            const old=source[0];
+            if(old && old.OfficialID && old.OfficialID!=="0" && old.OfficialID!==key) throw Error("Исходный ID не совпал");
+            const total=src.availability_total || src.upgrade_variants;
+            if (!Number.isSafeInteger(total) || total<=0) throw Error("Не указан тираж");
+            return {
+              source_gift_id:key, gift_id:old ? String(old.GiftID) : "0", title:old?.Title || src.title,
+              stars:String(old?.Stars ?? src.stars), convert_stars:String(old?.ConvertStars ?? src.convert_stars),
+              enabled:old?.Enabled ?? true, sort_order:old?.SortOrder ?? 0, locked_until_date:0,
+              include_collectible:true, upgrade_stars:String(src.upgrade_stars), supply_total:total, slug_prefix:"official-"+key,
+              reason:"Luma: коллекционные атрибуты "+key
+            };
+          }
+          type Payload = NonNullable<ReturnType<typeof planGift>>;
+          type Entry = {src:Source, data?:Payload, note:string, revision?:string};
+          export function LumaGifts({reload}:{reload:()=>Promise<unknown>}) {
+            const [list,setList]=useState<Entry[]>([]);
+            const [progress,info]=useState("");
+            const [busy,lock]=useState(false);
+            const stop=useRef(false);
+            const ready=list.filter(e=>e.data);
+            async function scan(){
+              stop.current=false;
+              lock(true);info("Проверяю каталог…");setList([]);
+              try{
+                const [a,b]=await Promise.all([api.officialGifts(),api.gifts()]);
+                const all=a.gifts || [], rows=b.Gifts || [];
+                const next:Entry[]=[];
+                if(!all.some(s=>s.can_upgrade)) throw Error("На сервере нет каталога моделей. Проверьте источник официальных подарков GramSrv.");
+                for(const src of all.filter(s=>s.can_upgrade)){
+                  if(stop.current) break;
+                  info("Проверяю "+(src.title || src.source_gift_id));
+                  try{
+                    const data=planGift(src,rows,all);
+                    if(!data)continue;
+                    const g=rows.find(x=>String(x.GiftID)===data.gift_id);
+                    if(g){
+                      const active=await api.giftCollectibles(data.gift_id);
+                      if(active.found){
+                        const complete=active.models?.length===src.model_count && active.patterns?.length===src.pattern_count && active.backdrops?.length===src.backdrop_count;
+                        next.push({src,note:complete?"Уже подключено":"Есть свой набор. Проверьте вручную"});
+                        continue;
+                      }
+                    }
+                    next.push({src,data,revision:g?.RevisionID,note:g?"Новая версия · ID "+g.GiftID:"Добавить в каталог"});
+                  }catch(e){next.push({src,note:errorMessage(e)});}
+                }
+                if(!stop.current)setList(next);
+                info(stop.current?"Проверка остановлена":"Проверено "+next.length+" коллекций. Обычные подарки пропущены.");
+              }catch(e){info(errorMessage(e));}finally{lock(false);}
+            }
+            async function publish(){
+              if(!ready.length || !window.confirm("Опубликовать "+ready.length+" коллекций? Проверьте совпадение названий, ID и цен. При обновлении версии применяются стандартные условия продажи. Для подарков с особыми условиями уберите строку из списка."))return;
+              stop.current=false;lock(true);
+              let done=0;
+              try{
+                for (const item of ready){
+                  if(stop.current)break;
+                  const data=item.data!;
+                  info("Публикую "+item.src.title);
+                  let note="";
+                  try{
+                    const rows=(await api.gifts()).Gifts ?? [];
+                    const old=rows.find(g=>String(g.GiftID)===data.gift_id);
+                    if(data.gift_id==="0"){
+                      if(rows.some(g=>norm(g.Title)===norm(data.title) || g.OfficialID===data.source_gift_id))throw Error("Подарок уже появился. Повторите проверку");
+                    }else if(!old || old.RevisionID!==item.revision || (await api.giftCollectibles(data.gift_id)).found)throw Error("Версия изменилась");
+                    const p=await api.importOfficialGift({...data,confirm:false,command_id:""});
+                    if(!p.command_id || !p.dry_run || p.status==="failed")throw Error(p.message || "Ошибка проверки");
+                    if(p.details?.models!==item.src.model_count || p.details?.patterns!==item.src.pattern_count || p.details?.backdrops!==item.src.backdrop_count)
+                      throw Error("Набор атрибутов изменился. Обновите список");
+                    if(stop.current) break;
+                    const result=await api.importOfficialGift({...data,command_id:p.command_id,confirm:true});
+                    if(result.dry_run || result.status==="failed")throw Error(result.message || "Публикация отклонена");
+                    const id=String(result.details?.gift_id || old?.GiftID || "");
+                    if(!id) throw Error("Не найден ID после импорта");
+                    const check=await api.giftCollectibles(id);
+                    if(!check.found || check.models?.length!==item.src.model_count || check.patterns?.length!==item.src.pattern_count || check.backdrops?.length!==item.src.backdrop_count)
+                      throw Error("Проверьте состав после публикации");
+                    done++;note="Готово · ID "+id;
+                  }catch(e){note=errorMessage(e);}
+                  setList(prev=>prev.map(x=>x===item?{src:item.src,note}:x));
+                }
+                info((stop.current?"Остановлено. ":"")+"Подтверждено "+done+" из "+ready.length+". Подробности в таблице.");
+                await reload();
+              }catch(e){info(errorMessage(e));}finally{lock(false);}
+            }
+            return <details style={{padding:"16px",margin:"12px 0",border:"1px solid #8885",borderRadius:16}}>
+              <summary style={{cursor:"pointer",fontWeight:600}}>Коллекционные подарки · Luma</summary>
+              <p>Модели, символы и фоны из каталога сервера. Для обновления существующих подарков проверяется исходный ID. Существующие наборы сохраняются.</p>
+              <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+              <button type="button" className="btn" disabled={busy} onClick={()=>void scan()}>Проверить все</button>
+              <button type="button" className="btn primary" disabled={busy || !ready.length} onClick={()=>void publish()}>Опубликовать · {ready.length}</button>
+              {busy && <button type="button" className="btn" onClick={()=>{stop.current=true;}}>Остановить</button>}
+              </div><p role="status">{progress}</p>
+              {list.length>0 && <div style={{maxHeight:400,overflow:"auto"}}><table><thead><tr>
+                {["Подарок","Модели","Символы","Фоны","Цена ★","Улучшение ★","Тираж","Статус",""].map(x=><th key={x}>{x}</th>)}
+              </tr></thead><tbody>{list.map(({src,data,note})=><tr key={src.source_gift_id}>
+                <td>{src.title}<br/>{src.source_gift_id}</td><td>{src.model_count}</td><td>{src.pattern_count}</td><td>{src.backdrop_count}</td>
+                <td>{data?.stars}</td><td>{src.upgrade_stars}</td><td>{data?.supply_total}</td><td>{note}</td>
+                <td>{data && <button type="button" className="btn" disabled={busy} onClick={()=>setList(a=>a.filter(x=>x.src!==src))}>Исключить</button>}</td>
+              </tr>)}</tbody></table></div>}
+            </details>;
+          }
+          LUMAGIFTS
+          gofmt -w cmd/telesrv-admin/readstore.go
+          pushd cmd/telesrv-admin/web
+          npm ci --no-audit --no-fund
+          npm run build
+          test -s dist/index.html
+          popd
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../out/telesrv-admin ./cmd/telesrv-admin
+          cd ../out
+          cat > install-admin.py <<'LUMADEPLOY'
+          #!/usr/bin/env python3
+          """Install the admin build on the existing local GramSrv Compose deployment."""
+          import hashlib,json,pathlib,shutil,subprocess,os,time
+          P=pathlib.Path
+          src=P(__file__).resolve().parent
+          root=P("/opt/gramsrv/deploy/docker")
+          dest=P("/opt/luma-accounts")
+          def run(*args):
+              return subprocess.check_output(args,cwd=root,text=True).strip()
+          def check(ok,message):
+              if not ok: raise SystemExit(message)
+          def digest(p):
+              with p.open("rb") as f:
+                  h=hashlib.sha256()
+                  for block in iter(lambda:f.read(1024*1024),b""): h.update(block)
+                  return h.hexdigest()
+          def inspect(name):
+              return json.loads(run("docker","inspect",name))[0]
+          def compose(files):
+              cmd=["docker","compose","--env-file",str(root/".env"),"-p","gramsrv-main"]
+              for f in files: cmd.extend(["-f",str(f)])
+              return cmd
+          check(os.geteuid()==0 and (root/".env").is_file(),"Нужен root на существующем сервере Luma")
+          ids=run("docker","ps","-q","--filter","label=com.docker.compose.project=gramsrv-main","--filter","label=com.docker.compose.service=admin").split()
+          check(len(ids)==1,"Не найден единственный работающий сервис admin. Панель не изменена.")
+          old=inspect(ids[0])
+          name=old["Name"].lstrip("/")
+          paths=set(p for p in [old["Path"],*(old["Args"] or [])] if p.startswith("/") and P(p).name=="telesrv-admin")
+          if len(paths)!=1:
+              paths={run("docker","exec",name,"readlink","/proc/1/exe")}
+          binary=next(iter(paths))
+          check(binary.startswith("/") and P(binary).name=="telesrv-admin","Проверьте расположение telesrv-admin")
+          files=[P(p) for p in old["Config"]["Labels"]["com.docker.compose.project.config_files"].split(",")]
+          check(files and files[0].resolve()==(root/"compose.yaml").resolve() and all(p.is_file() for p in files),"Неожиданные пути Compose")
+          exe=src/"telesrv-admin"
+          sha=digest(exe)
+          check(any(line.split()==[sha,"telesrv-admin"] for line in (src/"SHA256SUMS").read_text().splitlines()),"Повреждён файл панели")
+          dest.mkdir(mode=0o755,exist_ok=True)
+          target=dest/("admin-"+sha)
+          if not target.exists():
+              with target.open("xb") as f, exe.open("rb") as s: shutil.copyfileobj(s,f)
+              target.chmod(0o755)
+          check(digest(target)==sha,"Контрольная сумма панели не совпала")
+          override=dest/("panel-"+sha[:16]+".yaml")
+          body=json.dumps({"services":{"admin":{"volumes":[str(target)+":"+binary+":ro"]}}},indent=2)
+          if override.exists(): check(override.read_text()==body,"Изменён файл панели Compose")
+          else: override.write_text(body)
+          base=[p for p in files if not(p.parent==dest and p.name.startswith("panel-"))]
+          cmd=compose(base+[override])
+          cfg=json.loads(run(*cmd,"config","--format","json"))["services"]["admin"]
+          check(run("docker","image","inspect","--format","{{.Id}}",cfg["image"])==old["Image"],"Изменился образ панели")
+          env=dict(item.split("=",1) for item in old["Config"]["Env"])
+          check(all(env.get(k)==v for k,v in cfg.get("environment",{}).items()),"Изменились параметры панели")
+          check(any(m["target"]==binary and m.get("read_only") and m["source"]==str(target) for m in cfg["volumes"]),"Нет подключения исполняемого файла")
+          def up(args):
+              subprocess.run(args+["up","-d","--no-deps","--no-build","--pull","never","--wait","--wait-timeout","120","admin"],cwd=root,check=True)
+          try:
+              up(cmd)
+              time.sleep(3)
+              new=inspect(name)
+              check(new["State"]["Running"] and not new["State"]["Restarting"] and new["RestartCount"]==0 and any(m["Destination"]==binary and m["Source"]==str(target) and not m["RW"] for m in new["Mounts"]),"Не удалось проверить запуск панели")
+          except (Exception,SystemExit):
+              up(compose(files))
+              raise
+          print("Luma Admin установлена. Обновите страницу с очисткой кэша.")
+          print("Восстановление предыдущей версии:",*compose(files),"up -d --no-deps --force-recreate admin")
+          LUMADEPLOY
+          cat > install-catalog.py <<'LUMACATALOG'
+          #!/usr/bin/env python3
+          """Validate a giftfetch snapshot, then optionally mount it read-only in GramSrv."""
+          import hashlib,json,pathlib,shutil,subprocess,os,time
+          P=pathlib.Path
+          src=P(__file__).resolve().parent
+          root=P("/opt/gramsrv/deploy/docker")
+          dest=P("/opt/luma-accounts")
+          def run(*args):
+              return subprocess.check_output(args,cwd=root,text=True).strip()
+          def check(ok,message):
+              if not ok: raise SystemExit(message)
+          def digest(p):
+              with p.open("rb") as f:
+                  h=hashlib.sha256()
+                  for block in iter(lambda:f.read(1024*1024),b""): h.update(block)
+                  return h.hexdigest()
+          def inspect(name):
+              return json.loads(run("docker","inspect",name))[0]
+          def compose(files):
+              cmd=["docker","compose","--env-file",str(root/".env"),"-p","gramsrv-main"]
+              for f in files: cmd.extend(["-f",str(f)])
+              return cmd
+          import argparse
+          def validate(folder):
+              path=folder/"manifest.json"
+              check(path.is_file() and not path.is_symlink(),"Не найден manifest.json")
+              m=json.loads(path.read_text("utf-8"))
+              check(m["schema"]==2 and m["gift_count"]==len(m["gifts"])>0,"Неподдерживаемый каталог")
+              docs={}
+              for d in m["documents"]:
+                  k=d["id"]
+                  check(k>0 and k not in docs,"Повтор документа")
+                  meta=d["file"]
+                  rel=P(meta["path"])
+                  check(not rel.is_absolute() and ".." not in rel.parts,"Неверный путь")
+                  file=folder/rel
+                  check(file.is_file() and file.resolve()==file and file.stat().st_size==meta["size"]>0 and digest(file)==meta["sha256"].lower(),"Ошибка проверки "+str(rel))
+                  docs[k]=file
+              items={g["id"]:g for g in m["gifts"]}
+              check(len(items)==m["gift_count"],"Повтор подарка")
+              for g in items.values():
+                  check(g["kind"]=="regular" and g["id"]>0 and g["stars"]>0 and len(g["document_ids"])==1 and g["document_ids"][0] in docs,"Некорректный подарок")
+              eligible=set()
+              counts=[0,0,0]
+              for group in m["upgrade_attribute_sets"]:
+                  k=group["gift_id"]
+                  check(k in items and k not in eligible,"Ошибка привязки модели")
+                  parts=[group[t] for t in ("models","patterns","backdrops")]
+                  check(all(parts) and sum(map(len,parts))==group["attribute_count"],"Неполный набор")
+                  check(all(a["document_id"] in docs for part in parts[:2] for a in part),"Нет анимации")
+                  eligible.add(k)
+                  if items[k].get("upgrade_stars",0)>0:
+                      counts=[n+len(part) for n,part in zip(counts,parts)]
+              check(all(counts),"Нет доступных улучшений")
+              print("Подарков",len(items),"• Моделей, символов и фонов",*counts)
+              return digest(path),[path,*docs.values()]
+          def install(folder,sha,assets):
+              check(os.geteuid()==0 and (root/".env").is_file(),"Нужен root на сервере Luma")
+              name="gramsrv-main-server-1"
+              old=inspect(name)
+              labels=old["Config"]["Labels"]
+              check(labels["com.docker.compose.project"]=="gramsrv-main" and labels["com.docker.compose.service"]=="server" and old["State"]["Health"]["Status"]=="healthy","Проверьте сервер")
+              files=[P(p) for p in labels["com.docker.compose.project.config_files"].split(",")]
+              check(files[0].resolve()==(root/"compose.yaml").resolve() and all(p.is_file() for p in files),"Файлы Compose недоступны")
+              dest.mkdir(parents=True,exist_ok=True,mode=0o755)
+              target=dest/("models-"+sha)
+              if not target.exists():
+                  import tempfile
+                  with tempfile.TemporaryDirectory(dir=dest) as tmp:
+                      stage=P(tmp)/"snapshot"
+                      stage.mkdir(mode=0o755)
+                      for path in assets:
+                          item=stage/path.relative_to(folder)
+                          item.parent.mkdir(parents=True,exist_ok=True)
+                          shutil.copyfile(path,item)
+                          item.chmod(0o644)
+                      check(validate(stage)[0]==sha,"Ошибка копирования")
+                      stage.rename(target)
+              check(validate(target)[0]==sha,"Каталог изменён")
+              mount="/usr/share/telesrv/luma-gifts"
+              opt="TELESRV_OFFICIAL_GIFTS_DIR"
+              override=dest/("catalog-"+sha[:20]+".yaml")
+              body=json.dumps({"services":{"server":{"environment":{opt:mount},"volumes":[str(target)+":"+mount+":ro"]}}},indent=2)
+              if override.exists():check(override.read_text()==body,"Конфигурация изменена")
+              else:override.write_text(body)
+              base=[p for p in files if not(p.parent==dest and p.name.startswith("catalog-"))]
+              cmd=compose(base+[override])
+              cfg=json.loads(run(*cmd,"config","--format","json"))["services"]["server"]
+              check(run("docker","image","inspect","--format","{{.Id}}",cfg["image"])==old["Image"],"Изменился образ")
+              env=dict(item.split("=",1) for item in old["Config"]["Env"])
+              check(all(env.get(k)==v for k,v in cfg["environment"].items() if k!=opt) and cfg["environment"][opt]==mount,"Изменена конфигурация сервера")
+              def up(args):
+                  subprocess.run(args+["up","-d","--no-deps","--no-build","--pull","never","--wait","--wait-timeout","180","server"],cwd=root,check=True)
+              try:
+                  up(cmd)
+                  new=inspect(name)
+                  check(sorted(e for e in new["Config"]["Env"] if not e.startswith(opt+"="))==sorted(e for e in old["Config"]["Env"] if not e.startswith(opt+"=")),"Изменилось окружение")
+                  check(any(m["Destination"]==mount and m["Source"]==str(target) and not m["RW"] for m in new["Mounts"]),"Нет каталога")
+                  run("docker","exec",name,"test","-r",mount+"/manifest.json")
+              except (Exception,SystemExit):
+                  up(compose(files))
+                  raise
+              print("Каталог доступен. Откройте Подарки → Коллекционные подарки → Проверить все.")
+              print("Откат подключения:",*compose(files),"up -d --no-deps --force-recreate server")
+          if __name__=="__main__":
+              parser=argparse.ArgumentParser()
+              parser.add_argument("folder",type=P)
+              parser.add_argument("--apply",action="store_true")
+              args=parser.parse_args()
+              folder=args.folder.resolve()
+              sha,assets=validate(folder)
+              if args.apply: install(folder,sha,assets)
+              else: print("Проверка пройдена. Для подключения добавьте --apply.")
+          LUMACATALOG
+          cat > README-RU.txt <<'LUMAREADME'
+          Luma 10.1 · сервер и админка GramSrv
+          Для действующего проекта gramsrv-main в /opt/gramsrv/deploy/docker на Ubuntu x86_64.
+          Сделайте резервную копию данных и настроек Compose. Проверьте обновление на тестовой копии.
+          После скачивания артефакта Luma-Server распакуйте его и выполните sha256sum -c SHA256SUMS на Ubuntu.
+
+          1. Верификация
+          В исходной версии уже есть Аккаунты → Подробнее → Подтвердить аккаунт.
+          Для кнопки в самом списке выполните от root из каталога артефакта
+            python3 install-admin.py
+          Обновится только admin. После перезагрузки страницы откройте Аккаунты и нажмите «Выдать галочку». Проверьте ID, введите основание для журнала и подтвердите команду. Заявка от пользователя не требуется. Для снятия отметки используйте «Снять галочку».
+
+          2. Коллекционные подарки
+          Сначала откройте Подарки → Коллекционные подарки · Luma → Проверить все.
+          Если каталог доступен, перейдите к пункту 3. ZIP с обычными подарками не содержит полного набора атрибутов.
+          Серверу нужен каталог GramSrv schema 2 с manifest.json и файлами. Подойдёт существующая папка, полученная через cmd/giftfetch. Если её нет, в комплекте есть утилита для Windows x64. Для неё потребуется собственная ранее авторизованная сессия gotd в формате telegram.FileSessionStorage. Не используйте файлы авторизации от других клиентов. Не отправляйте сессию в чат, на GitHub или на VPS. На своём ПК в PowerShell, указав локальный путь к сессии вне папки экспорта, выполните
+            $env:SESSION = 'C:\Private\session.json'
+            .\giftfetch.exe -out .\official-gifts -skip-thumbs
+            Remove-Item Env:SESSION
+          Дождитесь завершения без ошибок и перенесите на сервер только папку official-gifts.
+          Из каталога распакованного артефакта на сервере выполните
+            python3 install-catalog.py /root/official-gifts
+          После успешной проверки и в согласованное время обслуживания
+            python3 install-catalog.py /root/official-gifts --apply
+          Вторая команда пересоздаёт только контейнер server с прежним образом и новым каталогом для чтения. Соединения ненадолго прервутся. Сохраняйте выведенные команды отката. Отмена подключения не удалит опубликованные подарки.
+
+          3. Публикация
+          Вернитесь в Подарки → Коллекционные подарки · Luma → Проверить все.
+          Проверьте ID и цены. Сначала исключите всё, кроме одной тестовой позиции. Публикация создаёт новую версию подарка либо новый подарок. Условия продажи при обновлении берутся из исходного каталога. Исключите позиции с особыми условиями. Нажмите Опубликовать. Проверьте получение подарка в клиенте, стоимость улучшения, списание звёзд и уникальный номер. При повторной проверке готовые наборы пропускаются. Это коллекции внутри Luma без вывода на TON.
+
+          4. Сервис сообщений
+          На версии из rusgram v9 основной бинарник уже поддерживает улучшения. Для шагов 1–3 не запускайте install.py. Этот отдельный установщик меняет основной бинарник и без --public переведёт сервер на локальный адрес. Не меняйте сетевой режим при обновлении админки.
+          LUMAREADME
+          python3 -c 'import ast,pathlib; [ast.parse(p.read_text()) for p in pathlib.Path().glob("*.py")]'
+          sha256sum telesrv-admin install.py install-admin.py install-catalog.py >> SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cd ../server
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../out/giftfetch.exe ./cmd/giftfetch
+          cd ../out
+          sha256sum giftfetch.exe >> SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Luma-Server
+          path: out/
+          if-no-files-found: error
+  android:
+    if: github.event_name == 'workflow_dispatch' && inputs.platform != 'ios' && inputs.platform != 'server'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: owpengram/owpengram-android-client
+          ref: 9adc76b8408fb943e4965f34bb362740f0c1307e
+          path: android
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK, NDK and CMake
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.22.1'
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Check Android SDK and fetch native sources
+        run: |
+          set -euo pipefail
+          for item in platforms/android-36/android.jar build-tools/36.0.0/apksigner ndk/27.2.12479018/source.properties cmake/3.22.1/bin/cmake; do
+            if [[ ! -f "$ANDROID_HOME/$item" ]]; then
+              echo "::error::Missing Android SDK component $item"
+              exit 1
+            fi
+          done
+          git -C android submodule update --init --recursive --depth 1 --jobs 3
+      - name: Configure private server for Android
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json,re,sys
+          k=json.dumps('-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA2JluL/wk3J/5f1MnSYV9FwgvMWT1moc74K7ctHlQUwS0JAKWyUB0\nvLHmpjSBHaKBeRxX6OoHEnJzek6ZrqcXeNtG8B48EUAFYMG3kIlE6MmWxd9rMBHH\ndkalyfr+mCazQJPU5gNIwyBA3szN58JNZX8y269T10Y+IeTd6Oj84/w2G080cPl3\nmtaM46beJSa43ES6EMHuVh25SLdisbvyST2cXHPypwkAd98K3S1Lfoftr4pqyMT/\nleH3+lvZdfkTxCn9x/r0oD3CRNQ5T+G1HHjUMt5mJny26idBuk0Gh9wiLT5G0RTD\ngwcgdtC7Sa+aAqev70v4b8w1wE8ayS5bwwIDAQAB\n-----END RSA PUBLIC KEY-----')
+          def edit(p,old,new,n=1):
+              p=Path(p)
+              t=p.read_text(encoding="utf-8")
+              assert t.count(old)==n,(str(p),old,t.count(old))
+              p.write_text(t.replace(old,new),encoding="utf-8",newline="\n")
+          if True:
+              base=Path('android/TMessagesProj/src/main')
+              java=base/'java/org/telegram'
+              servers=java/'owpengram/OwpengramServers.java'
+              sel=java/'ui/ServerSelectFragment.java'
+              edit(servers,'    // --- Built-in servers ---','''    // Luma private network. Keep the upstream server identities separate.
+              public static OwpengramServer lumaServer() {
+                  OwpengramServer s = new OwpengramServer();
+                  s.id = "luma-private-dc2";
+                  s.name = "Luma";
+                  s.description = "Частный сервер Luma • Виртуальные номера +7 000";
+                  s.host = "168.113.162.212";
+                  s.port = 2398;
+                  s.isOfficial = false;
+                  s.isTelegram = false;
+                  s.multiDc = false;
+                  s.mainDcId = 2;
+                  s.rsaPublicKey = '''+k+''';
+                  s.rsaKeyFingerprint = 0;
+                  return s;
+              }
+
+              // --- Built-in servers ---''')
+              edit(servers, '        result.add(telegramServer());', '        result.add(lumaServer());\n        result.add(telegramServer());')
+              edit(sel,'        servers.addAll(OwpengramServers.listServers());','        servers.add(OwpengramServers.lumaServer());')
+              edit(sel,'        OwpengramServers.refreshServersInfo();','        // The private endpoint is pinned in this build.')
+              edit(sel,'        pingAll();','        // joinServer checks availability.')
+              edit(sel,'        return fragmentView;', '''        frame.post(() -> {
+                      if (!destroyed && getParentActivity() != null) {
+                          joinServer(OwpengramServers.lumaServer());
+                      }
+                  });
+                  return fragmentView;''')
+              edit(sel,'        rows.add("official");','        // Single private network.')
+              edit(sel,'        rows.add("add");','        // Tap the Luma row to retry.')
+              edit(sel,'            presentFragment(new ServerInfoFragment((OwpengramServer) o, this::reloadServers));','            joinServer((OwpengramServer) o);')
+              edit(sel,'"Choose a server"','"Luma"')
+              edit(sel,'"Pick where to sign in"','"Виртуальные номера +7 000"')
+              edit(sel,'"Custom servers"','"Подключение"')
+              edit(sel,'        if (server == null) return;\n        // The premium','''        if (server == null || destroyed || joiningLuma) return;
+                  if (UserConfig.getInstance(loginAccount >= 0 ? loginAccount : currentAccount).isClientActivated()) return;
+                  joiningLuma = true;
+                  // The premium''')
+              edit(sel,'    private Runnable connectPoll;', '    private boolean joiningLuma;\n    private Runnable connectPoll;')
+              edit(sel,'                    b.setTitle("Server unreachable");','                    joiningLuma = false;\n                    b.setTitle("Сервер Luma недоступен");')
+              edit(sel,'    private void showConnectFailed(OwpengramServer server) {','    private void showConnectFailed(OwpengramServer server) {\n        joiningLuma = false;')
+              edit("android/gradle.properties","APP_PACKAGE=com.owpengram.messenger","APP_PACKAGE=org.lumaprivate.messenger")
+              for p in (base/'res').glob('values*/strings.xml'):
+                  if 'name="AppName">OwpenGram<' in p.read_text(encoding='utf-8'):
+                      edit(p,'name="AppName">OwpenGram<','name="AppName">Luma<')
+              app='android/TMessagesProj_AppStandalone/build.gradle'
+              edit(app,'abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"','abiFilters "arm64-v8a"')
+              edit(app,'minifyEnabled true','minifyEnabled false')
+              edit('android/TMessagesProj/build.gradle','            cmake {\n                version', '            cmake {\n                abiFilters "arm64-v8a"\n                version')
+
+          p=Path(app)
+          s=p.read_text()
+          s,count=re.subn(r' (RELEASE_(?:KEY_ALIAS|KEY_PASSWORD|STORE_PASSWORD))\b',r" System.getenv('ORG_GRADLE_PROJECT_\1')",s)
+          assert count == 6
+          p.write_text(s)
+          from pathlib import Path
+          import sys
+          def replace1(t, old, new):
+              if t.count(old)!=1:
+                  raise ValueError(f'expected exactly one anchor: {old[:90]!r}, got {t.count(old)}')
+              return t.replace(old,new)
+          def put(p,t):
+              Path(p).write_bytes(t.encode())
+          def change(p,old,new):
+              put(p,replace1(Path(p).read_text(encoding="utf-8"),old,new))
+          
+          def android():
+              p='android/TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java'
+              change(p,'    private boolean syncContacts = true;', '    private boolean syncContacts = false;')
+              change(p,'savedInstanceState.getInt("syncContacts", 1)', 'savedInstanceState.getInt("syncContacts", 0)')
+              old='    private void fillNextCodeParams(Bundle params, TLRPC.auth_SentCode res, boolean animate) {'
+              change(p, old, old+'''
+                  if (activityMode == MODE_LOGIN && res instanceof TLRPC.TL_auth_sentCode &&
+                          res.phone_code_hash != null && res.phone_code_hash.matches("luma_new_[0-9a-f]{48}")) {
+                      params.putString("phoneHash", res.phone_code_hash);
+                      setPage(VIEW_REGISTER, true, params, false);
+                      return;
+                  }''')
+              old='            int bottomMargin = 72;\n            if (newAccount && activityMode == MODE_LOGIN) {'
+              change(p, old, '''            if (activityMode == MODE_LOGIN) {
+                          TextView lumaRandom = new TextView(context);
+                          lumaRandom.setText("Случайный номер Luma  +7 000");
+                          lumaRandom.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
+                          lumaRandom.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+                          lumaRandom.setGravity(Gravity.CENTER);
+                          lumaRandom.setOnClickListener(v -> {
+                              if (nextPressed) return;
+                              String suffix = String.format(java.util.Locale.US, "%07d",
+                                      new java.security.SecureRandom().nextInt(10000000));
+                              codeField.setText("7");
+                              phoneField.setText("000" + suffix);
+                              phoneField.setSelection(phoneField.length());
+                          });
+                          addView(lumaRandom, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 44));
+                      }
+          
+          '''+old)
+          
+          android()
+          PY
+      - name: Assemble Luma arm64
+        working-directory: android
+        env:
+          STORE: ${{ secrets.LUMA_KEYSTORE_BASE64 }}
+          ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD: ${{ secrets.LUMA_KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.LUMA_KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS: luma
+        run: |
+          set -euo pipefail
+          umask 077
+          ks=TMessagesProj/config/release.keystore
+          if [[ -n "$STORE" ]]; then
+            test -n "$ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD"
+            printf '%s' "$STORE" | base64 --decode > "$ks"
+          else
+            echo "::warning::Temporary APK signature. For future updates supply LUMA_KEYSTORE_BASE64 and LUMA_KEYSTORE_PASSWORD with alias luma."
+            export ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD="$(openssl rand -hex 24)"
+            export ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD="$ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD"
+            keytool -genkeypair -alias luma -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Luma Test" -keystore "$ks" -storepass:env ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD -keypass:env ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD
+          fi
+          unset STORE
+          # ARM64 is already selected via abiFilters. IDE-only ABI targeting implies testOnly.
+          bash gradlew --no-daemon --max-workers=2 -Pandroid.injected.testOnly=false -Pkotlin.compiler.execution.strategy=in-process -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" :TMessagesProj_AppStandalone:assembleAfatStandalone
+          python3 - <<'APK'
+          from pathlib import Path
+          import os, re, json, zipfile, shutil, subprocess
+          root = Path.cwd()
+          tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+          package = "org.lumaprivate.messenger"
+          outputs, files = set(), set()
+          for folder, dirs, names in os.walk(root):
+              dirs[:] = [d for d in dirs if d not in (".git", ".gradle", ".cxx")]
+              base = Path(folder)
+              files.update((base/n).resolve() for n in names if n.lower().endswith(".apk"))
+              if "output-metadata.json" not in names:
+                  continue
+              try:
+                  meta = json.loads((base/"output-metadata.json").read_text())
+              except (OSError, ValueError):
+                  continue
+              if not isinstance(meta, dict) or str(meta.get("variantName")).lower() != "afatstandalone":
+                  continue
+              for item in meta.get("elements", []):
+                  if item.get("outputFile"):
+                      outputs.add((base/item["outputFile"]).resolve())
+          def require_installable(badging, manifest):
+              if not re.search(r'(?m)^\s*E: application(?:\s|\()', manifest):
+                  raise SystemExit("Unable to read application manifest")
+              for line in badging.splitlines():
+                  if line.strip().startswith("testOnly="):
+                      flag = line.split("=",1)[1].strip(" '\"").lower()
+                      if flag not in ("false","0","0x0","0x00000000"):
+                          raise SystemExit("INSTALL_FAILED_TEST_ONLY: refusing to publish a test APK")
+              for line in manifest.splitlines():
+                  if re.search(r':testOnly(?:\(|=)', line):
+                      flag = line.split("=",1)[-1].split()[0].lower()
+                      if flag not in ("false","0","0x0","0x00000000"):
+                          raise SystemExit("INSTALL_FAILED_TEST_ONLY: check Gradle flags")
+          matches = []
+          for p in sorted(files):
+              if not p.is_relative_to(root) or not p.is_file():
+                  continue
+              rel = p.relative_to(root).as_posix()
+              print("APK candidate:", rel)
+              try:
+                  with zipfile.ZipFile(p) as z:
+                      entries = z.namelist()
+                      if not {"AndroidManifest.xml", "classes.dex"}.issubset(entries):
+                          continue
+                      if not any(n.startswith("lib/arm64-v8a/") and n.endswith(".so") for n in entries):
+                          continue
+              except zipfile.BadZipFile:
+                  continue
+              result = subprocess.run([tools/"aapt2","dump","badging",p], capture_output=True, text=True, errors="replace")
+              if result.returncode or not re.search(r"^package: name='" + re.escape(package) + "'", result.stdout, re.M):
+                  print("Skipping other or unreadable package", result.stderr[:240])
+                  continue
+              if subprocess.run([tools/"apksigner","verify",p],capture_output=True).returncode:
+                  print("Skipping unsigned or invalid APK")
+                  continue
+              rank = (p in outputs, "/outputs/apk/" in rel, "TMessagesProj_AppStandalone" in p.parts, "intermediates" not in p.parts)
+              matches.append((rank,p))
+          if not matches:
+              raise SystemExit("No signed Luma arm64 APK found after assembleAfatStandalone")
+          best = max(rank for rank,p in matches)
+          selected = [p for rank,p in matches if rank == best]
+          if len(selected) != 1:
+              raise SystemExit("Ambiguous APK outputs: " + str(selected))
+          def dump(*args):
+              return subprocess.check_output([tools/"aapt2","dump",*args,selected[0]],text=True,errors="replace")
+          require_installable(dump("badging"), dump("xmltree","--file","AndroidManifest.xml"))
+          print("Verified non-test package:", selected[0].relative_to(root))
+          shutil.copyfile(selected[0],root.parent/"Luma-arm64.apk")
+          APK
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose ../Luma-arm64.apk
+          unzip -Z1 ../Luma-arm64.apk | grep '^lib/arm64-v8a/.*\.so$' > /dev/null
+      - uses: actions/upload-artifact@v7
+        with:
+          path: Luma-arm64.apk
+          archive: false
+          if-no-files-found: error
+  ios:
+    if: github.event_name == 'push' || (inputs.platform != 'android' && inputs.platform != 'server')
+    name: iOS on ${{ inputs.ios_runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.ios_runner || 'macos-26-intel' }}
+    timeout-minutes: 340
+    env:
+      LUMA_IOS_MODE: ${{ inputs.ios_mode || 'fast' }}
+    steps:
+      - name: Choose Xcode and check Git LFS
+        run: |
+          set -euo pipefail
+          selected=""
+          for v in 27.1 27.2 27.3 27.0 26.6 26.5 26.4.1 26.3 26.2 26.1.1 26.0.1; do
+            candidate="/Applications/Xcode_$v.app/Contents/Developer"
+            if [[ -x "$candidate/usr/bin/xcodebuild" ]]; then
+              selected="$candidate"
+              break
+            fi
+          done
+          if [[ -n "$selected" ]]; then
+            sudo xcode-select -s "$selected"
+            export DEVELOPER_DIR="$selected"
+            echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          uname -m
+          if ! xcodebuild -version | grep -E '^Xcode 27[.]1$' >/dev/null; then
+            echo "::warning::Client targets Xcode 27.1. If compilation fails with this SDK, select xcode-27."
+          fi
+          command -v git-lfs || brew install git-lfs
+          git lfs install
+      - uses: actions/checkout@v6
+        with:
+          repository: owpengram/owpengram-ios
+          ref: e55c5c4512a792d477ff5710c27de1c43d254808
+          path: ios
+          lfs: true
+          persist-credentials: false
+      - name: Luma · Native iOS Profile v2
+        run: |
+          if ! grep -q "var profileV2:" ios/submodules/TelegramUIPreferences/Sources/ExperimentalUISettings.swift; then
+            echo "::warning::The pinned iOS revision lacks Profile v2. Retaining the native profile."
+            exit 0
+          fi
+          set -euo pipefail
+          node <<'LUMAPROFILE'
+          function changeIOS(src) {
+            if (!/\bvar\s+profileV2\s*:\s*Bool\b/.test(src)) throw Error("No native profileV2 flag in this OwpenGram revision");
+            function once(re, sub) {
+              if ([...src.matchAll(re)].length !== 1) throw Error("Profile V2 source changed: " + re);
+              src = src.replace(re, sub);
+            }
+            once(/(\bprofileV2\s*:\s*)false\b/g, '$1true');
+            once(/(self\.profileV2\s*=\s*try\s+container\.decodeIfPresent\(Bool\.self,\s*forKey:\s*"profileV2"\s*\)\s*\?\?\s*)false\b/g, '$1true');
+            // The upstream encoder saves false for every existing installation.
+            // Re-key only this preference so existing installs migrate just once.
+            once(/(self\.profileV2\s*=\s*try\s+container\.decodeIfPresent\(Bool\.self,\s*forKey:\s*)"profileV2"/g,'$1"lumaProfileV2v1"');
+            once(/(container\.encode\(self\.profileV2,\s*forKey:\s*)"profileV2"/g,'$1"lumaProfileV2v1"');
+            return src;
+          }
+          const fs = require('node:fs');
+          const path = 'ios/submodules/TelegramUIPreferences/Sources/ExperimentalUISettings.swift';
+          const native = require('node:child_process').execFileSync('git',['-C','ios','grep','-l','-i','profilev2','--','submodules/**/*.swift'],{encoding:'utf8'});
+          if (!native.split('\n').some(p=>p && !p.endsWith('ExperimentalUISettings.swift') && !p.includes('DebugSettings'))) throw Error('Missing native Profile v2 routing');
+          fs.writeFileSync(path, changeIOS(fs.readFileSync(path,'utf8')));
+          console.log('Native Profile v2 enabled; existing accounts can opt out in debug settings.');
+          LUMAPROFILE
+      - name: Select Bazel and WASI SDK for this Mac
+        working-directory: ios
+        run: |
+          python3 - <<'BAZEL'
+          from pathlib import Path
+          import json, platform
+          path = Path("versions.json")
+          data = json.loads(path.read_text())
+          sha = {
+              "arm64": "dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6",
+              "x86_64": "14c9bcb01303b38192e0e2895051c1bcf19bf89d7e416f5aeeeb48b6b624cfbf",
+          }
+          if data["bazel"] != "9.2.0:" + sha["arm64"]:
+              raise SystemExit("Unexpected upstream Bazel version")
+          arch = platform.machine()
+          data["bazel"] = "9.2.0:" + sha[arch]
+          path.write_text(json.dumps(data, indent=2) + "\n")
+          print("Bazel 9.2.0 for", arch)
+          module = Path("MODULE.bazel")
+          src = module.read_text()
+          start = src.index('name = "wasi_sdk_macos",')
+          end = src.index("\n)", start)
+          block = src[start:end]
+          arm = "wasi-sdk-33.0-arm64-macos"
+          native = f"wasi-sdk-33.0-{arch}-macos"
+          arm_digest = "85c997a2665ead91673b5bb88b7d0df3fc8900df3bfa244f720d478187bbdc78"
+          intel_digest = "18f3f201ba9734e6a4455b0b6410690395a55e9ffa9f6f5066f66083a94b93b3"
+          if block.count(arm) != 2 or block.count(arm_digest) != 1:
+              raise SystemExit("Unexpected WASI SDK archive, check upstream MODULE.bazel")
+          if arch == "x86_64":
+              block = block.replace(arm, native).replace(arm_digest, intel_digest)
+              module.write_text(src[:start] + block + src[end:])
+          print("Host compiler:", native, " / iPhone target: arm64")
+          BAZEL
+      - name: Check iPhone SDK and prepare compatible display layout
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          python3 - <<'DISPLAY'
+          from pathlib import Path
+          import re, subprocess
+          version = subprocess.check_output(["xcrun","--sdk","iphoneos","--show-sdk-version"],text=True).strip()
+          match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", version)
+          if not match:
+              raise SystemExit("Unrecognised iPhone SDK version: " + version)
+          source = Path("submodules/Display/Source")
+          cases = [
+              ("ReservedArea.swift", 4, r"view.reservedRegions(kind: .occlusion).filter(\.isActive).map(\.frame)", "[]"),
+              ("WindowContent.swift", 8, r"self.eventView.reservedRegions(kind: .division).first(where: \.isActive)?.frame", "nil"),
+          ]
+          modern = tuple(map(int,match.groups())) >= (27,1)
+          edits = {}
+          probes = ["import UIKit"]
+          for name, spaces, call, fallback in cases:
+              path = source/name
+              src = path.read_text()
+              pad = " " * spaces
+              branch = (pad + "if #available(iOS 27.1, *) {\n" +
+                        pad + "    return " + call + "\n" + pad + "}\n")
+              tail = pad + "return " + fallback + "\n"
+              if src.count(branch + tail) != 1:
+                  raise SystemExit("Unexpected upstream display code: " + name)
+              if not modern:
+                  src = src.replace(branch + tail, tail, 1)
+                  edits[path] = src
+              if not modern and ".reservedRegions(" in src:
+                  raise SystemExit("Unpatched display API in " + name)
+              kind = "[CGRect]" if fallback == "[]" else "CGRect?"
+              body = (branch if modern else "").replace("self.eventView.", "view.") + tail
+              probes.append("@MainActor func test" + path.stem + "(_ view: UIView) -> " + kind + " {\n" + body + "}")
+          for path, src in edits.items():
+              path.write_text(src)
+          print("iPhone SDK", version, "using", "reserved regions" if modern else "legacy safe-area layout")
+          sdk = subprocess.check_output(["xcrun","--sdk","iphoneos","--show-sdk-path"],text=True).strip()
+          subprocess.run(["xcrun","--sdk","iphoneos","swiftc","-typecheck","-sdk",sdk,
+                          "-target","arm64-apple-ios15.0","-"],input="\n".join(probes),text=True,check=True)
+          DISPLAY
+      - name: Fetch dependencies at their pinned commits
+        working-directory: ios
+        run: |
+          set -eu
+          git config submodule.submodules/TgVoipWebrtc/tgcalls.url https://github.com/TelegramMessenger/tgcalls.git
+          git submodule update --init --recursive --depth 1 --jobs 4
+          test "$(git -C submodules/TgVoipWebrtc/tgcalls rev-parse HEAD)" = ed8269b186d0e62acc36e666118d10bdab592ec5
+      - name: Configure private server for iPhone
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json,re,sys
+          k=json.dumps('-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA2JluL/wk3J/5f1MnSYV9FwgvMWT1moc74K7ctHlQUwS0JAKWyUB0\nvLHmpjSBHaKBeRxX6OoHEnJzek6ZrqcXeNtG8B48EUAFYMG3kIlE6MmWxd9rMBHH\ndkalyfr+mCazQJPU5gNIwyBA3szN58JNZX8y269T10Y+IeTd6Oj84/w2G080cPl3\nmtaM46beJSa43ES6EMHuVh25SLdisbvyST2cXHPypwkAd98K3S1Lfoftr4pqyMT/\nleH3+lvZdfkTxCn9x/r0oD3CRNQ5T+G1HHjUMt5mJny26idBuk0Gh9wiLT5G0RTD\ngwcgdtC7Sa+aAqev70v4b8w1wE8ayS5bwwIDAQAB\n-----END RSA PUBLIC KEY-----')
+          def edit(p,old,new,n=1):
+              p=Path(p)
+              t=p.read_text(encoding="utf-8")
+              assert t.count(old)==n,(str(p),old,t.count(old))
+              p.write_text(t.replace(old,new),encoding="utf-8",newline="\n")
+          if True:
+              servers="ios/submodules/TelegramCore/Sources/Owpengram/OwpengramServers.swift"
+              edit(servers,'    public static var telegram: OwpengramServer {','''    public static var luma: OwpengramServer {
+                  return OwpengramServer(id: "luma-private-dc2", name: "Luma",
+                      host: "168.113.162.212", port: 2398,
+                      serverDescription: "Частный сервер Luma • Виртуальные номера +7 000",
+                      rsaPublicKey: '''+k+''', isTelegram: false, mainDcId: 2)
+              }
+
+              public static var telegram: OwpengramServer {''')
+              edit(servers,'return [telegram, owpengram] + customServers(rootPath: rootPath)','return [luma] + customServers(rootPath: rootPath)')
+              auth="ios/submodules/AuthorizationUI/Sources/AuthorizationSequenceController.swift"
+              edit(auth,'strongSelf.pushViewController(strongSelf.owpengramServerPickerController(isRoot: false))','strongSelf.owpengramStartAuth(server: OwpengramServers.luma)')
+              edit(auth,'''                        let picker = self.owpengramServerPickerController(isRoot: true)
+                                  if self.viewControllers.last !== picker {
+                                      self.setViewControllers([picker], animated: !self.viewControllers.isEmpty)
+                                  }''','''                        self.owpengramStartAuth(server: OwpengramServers.luma)''')
+              edit(auth,'strongSelf.owpengramReopenServerPicker = true','strongSelf.owpengramReopenServerPicker = false')
+              b=Path('ios/Telegram/BUILD')
+              edit(b,'<string>OwpenGram</string>','<string>Luma</string>',b.read_text().count('<string>OwpenGram</string>'))
+
+          conf=Path('ios/build-system/owpengram-configuration.json')
+          config=json.loads(Path(str(conf)+'.example').read_text())
+          config.update(bundle_id='org.lumaprivate.messenger',api_id='8',api_hash='0'*32,
+                        team_id='LUMAPRIV01',app_specific_url_scheme='lumaprivate')
+          conf.write_text(json.dumps(config))
+          with Path('ios/.bazelrc').open('a') as f:
+              print('', 'build --//Telegram:disableExtensions', 'build --//Telegram:disableProvisioningProfiles',
+                    'build --features=disable_legacy_signing','build --action_env=HOME','build --host_action_env=HOME','build --jobs=3',sep='\n',file=f)
+          from pathlib import Path
+          import sys
+          def replace1(t, old, new):
+              if t.count(old)!=1:
+                  raise ValueError(f'expected exactly one anchor: {old[:90]!r}, got {t.count(old)}')
+              return t.replace(old,new)
+          def put(p,t):
+              Path(p).write_bytes(t.encode())
+          def change(p,old,new):
+              put(p,replace1(Path(p).read_text(encoding="utf-8"),old,new))
+          
+          def ios():
+              p='ios/submodules/TelegramCore/Sources/Authorization.swift'
+              old='                        let (type, phoneCodeHash, nextType, codeTimeout) = (sentCodeData.type, sentCodeData.phoneCodeHash, sentCodeData.nextType, sentCodeData.timeout)\n                        let parsedType = SentAuthorizationCodeType(apiType: type)'
+              change(p,old,old.split('\n')[0]+'''
+                                  if phoneCodeHash.hasPrefix("luma_new_"), phoneCodeHash.utf8.count == 57,
+                                     OwpengramServers.server(accountBasePath: account.basePath)?.id == "luma-private-dc2" {
+                                      transaction.setState(UnauthorizedAccountState(isTestingEnvironment: account.testingEnvironment, masterDatacenterId: account.masterDatacenterId, contents: .signUp(number: phoneNumber, codeHash: phoneCodeHash, firstName: "", lastName: "", termsOfService: nil, syncContacts: false)))
+                                      return .single(.sentCode(account))
+                                  }
+          '''+old.split('\n')[1])
+              p='ios/submodules/AuthorizationUI/Sources/AuthorizationSequencePhoneEntryController.swift'
+              old='        self.hasActiveInput = true'
+              change(p,old,old+'''
+                  let lumaRandom = UIButton(type: .system)
+                  lumaRandom.setTitle("Случайный +7 000", for: .normal)
+                  lumaRandom.accessibilityLabel = "Случайный номер Luma"
+                  lumaRandom.addTarget(self, action: #selector(self.lumaGenerateNumber), for: .touchUpInside)
+                  lumaRandom.sizeToFit()
+                  self.navigationItem.titleView = lumaRandom''')
+              old='    @objc private func cancelPressed() {'
+              change(p,old,'''    @objc private func lumaGenerateNumber() {
+                  guard !self.inProgress, self.confirmationController == nil else { return }
+                  let suffix = String(format: "%07d", Int.random(in: 0...9999999))
+                  self.updateData(countryCode: 7, countryName: nil, number: "000" + suffix)
+              }
+          
+          '''+old)
+          
+          ios()
+          PY
+      - name: Luma iOS · private phone login and error codes
+        run: |
+          set -euo pipefail
+          python3 - <<'LUMAIOS'
+          from pathlib import Path
+          import os
+          def edit(path, old, new, count=1):
+              src = path.read_text()
+              if src.count(old) != count:
+                  raise RuntimeError(f'{path}: unexpected count for {old[:50]}: {src.count(old)}')
+              path.write_text(src.replace(old, new))
+          ui = Path('ios/submodules/AuthorizationUI/Sources')
+          phone = ui / 'AuthorizationSequencePhoneEntryController.swift'
+          flow = ui / 'AuthorizationSequenceController.swift'
+          core = Path('ios/submodules/TelegramCore/Sources/Authorization.swift')
+          node = Path('ios/submodules/PhoneInputNode/Sources/PhoneInputNode.swift')
+          # Do not interpret the reserved prefix as a country code or reformat it as a real subscriber.
+          edit(node, '        var realRegionPrefix: String', '''        let lumaDigits = cleanPhoneNumber(inputText)
+                  let lumaAlias = lumaDigits.hasPrefix("+7000") || lumaDigits.hasPrefix("+77000")
+                  if lumaAlias {
+                      regionPrefix = "+7"
+                      text = lumaDigits
+                  }
+                  var realRegionPrefix: String''')
+          edit(node, 'if let mask = self.mask {\n            numberText = formatPhoneNumberToMask', 'if !lumaAlias, let mask = self.mask {\n            numberText = formatPhoneNumberToMask')
+          helper = r'''private func lumaPhoneDigits(_ raw: String) -> String? {
+              let value = raw.filter { $0 >= "0" && $0 <= "9" }
+              // A full pasted number can follow the existing +7 field.
+              if value.count == 12 && value.hasPrefix("77000") { return String(value.dropFirst()) }
+              if value.count == 11 && value.hasPrefix("7000") { return value }
+              return nil
+          }
+          '''
+          test = helper.replace("private func", "func") + r'''
+          precondition(lumaPhoneDigits("+7 000 001-23-45") == "70000012345")
+          precondition(lumaPhoneDigits("+770001234567") == "70001234567")
+          precondition(lumaPhoneDigits("+70000000000") == "70000000000")
+          precondition(lumaPhoneDigits("70009999999") == "70009999999")
+          precondition(lumaPhoneDigits("7000123456") == nil)
+          precondition(lumaPhoneDigits("700012345678") == nil)
+          precondition(lumaPhoneDigits("79991234567") == nil)
+          '''
+          (Path(os.environ['RUNNER_TEMP'])/'luma-login.swift').write_text(test)
+          phone.write_text(phone.read_text() + '\n' + helper)
+          edit(phone, '        self.loadAndPresentPasskey(force: false)', '''        if self.account.flatMap({ OwpengramServers.server(accountBasePath: $0.basePath) })?.id != "luma-private-dc2" {
+                      self.loadAndPresentPasskey(force: false)
+                  }''')
+          edit(phone, '        guard self.confirmationController == nil else {\n            return\n        }\n        let (_, _, number)', '        guard self.confirmationController == nil, !self.inProgress else {\n            return\n        }\n        let (_, _, number)')
+          edit(phone,'            let logInNumber = cleanPhoneNumber(self.controllerNode.currentNumber, removePlus: true)', '''            let raw = self.controllerNode.currentNumber
+                      let requestNumber: String
+                      if let digits = lumaPhoneDigits(raw) {
+                          requestNumber = digits
+                          if cleanPhoneNumber(raw, removePlus: true) != digits {
+                              self.updateData(countryCode: 7, countryName: nil, number: String(digits.dropFirst()))
+                          }
+                      } else {
+                          let digits = cleanPhoneNumber(raw, removePlus: true)
+                          guard !digits.hasPrefix("7000"), !digits.hasPrefix("77000"), digits.count >= 7, digits.count <= 15 else {
+                              self.present(textAlertController(sharedContext: self.sharedContext, title: "Номер Luma", text: "После +7 введи 000 и ещё 7 цифр или выбери случайный номер.", actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
+                              return
+                          }
+                          // Keep existing non-virtual accounts reachable. The server enforces registration rules.
+                          requestNumber = digits
+                      }
+                      let logInNumber = requestNumber''')
+          edit(phone,'strongSelf.loginWithNumber?(strongSelf.controllerNode.currentNumber, strongSelf.controllerNode.syncContacts)', 'guard !strongSelf.inProgress else { return }\n                        strongSelf.loginWithNumber?(requestNumber, strongSelf.controllerNode.syncContacts)',2)
+          edit(flow,'countryCode: AuthorizationSequenceCountrySelectionController.defaultCountryCode(), number: ""','countryCode: 7, number: ""',3)
+          edit(flow,'let countryCode = AuthorizationSequenceCountrySelectionController.defaultCountryCode()', 'let countryCode: Int32 = 7',7)
+          src = flow.read_text()
+          start = src.index('controller?.inProgress = true',src.index('controller.loginWithNumber ='))
+          end = src.index('let disableAuthTokens',start)
+          flow.write_text(src[:start]+'''guard let target = OwpengramServers.server(accountBasePath: self.account.basePath),
+                            target.id == OwpengramServers.luma.id, target.host == OwpengramServers.luma.host,
+                            target.port == OwpengramServers.luma.port,
+                            target.effectiveRsaPublicKey == OwpengramServers.luma.effectiveRsaPublicKey else {
+                          controller?.dismissConfirmation()
+                          self.owpengramStartAuth(server: OwpengramServers.luma)
+                          return
+                      }
+                      controller?.inProgress = true
+                      '''+src[end:])
+          src = flow.read_text()
+          a = src.index('let disableAuthTokens',src.index('controller.loginWithNumber ='))
+          b = src.index('let _ = (authorizationPushConfiguration',a)
+          flow.write_text(src[:a]+'''let disableAuthTokens = true
+                          let authorizationPushConfiguration = Signal<AuthorizationCodePushNotificationConfiguration?, NoError>.single(nil)
+                          '''+src[b:])
+          # Only use this build's private login. Never forward private numbers to support email.
+          src = flow.read_text()
+          a = src.index('switch error {',src.index('let text: String',src.index('controller.loginWithNumber =')))
+          b = src.index('(controller.navigationController as? NavigationController)?.presentOverlay',a)
+          flow.write_text(src[:a]+r'''switch error {
+                                          case .invalidPhoneNumber:
+                                              text = "Luma · PHONE_NUMBER_INVALID\nДля регистрации нужен +7 000 и ещё 7 цифр. Можно нажать «Случайный +7 000»."
+                                          case .phoneBanned:
+                                              text = "Luma · PHONE_NUMBER_BANNED\nЭтот номер заблокирован."
+                                          case .timeout:
+                                              text = "Luma · TIMEOUT\nСервер не ответил. Проверь подключение к интернету."
+                                          case .appOutdated:
+                                              text = "Luma · UPDATE_APP_TO_LOGIN\nНужна новая версия приложения."
+                                          case .phoneLimitExceeded, .limitExceeded:
+                                              text = "Luma · FLOOD_WAIT\nСлишком много попыток. Попробуй позже."
+                                          case let .generic(info):
+                                              if let (code, reason) = info {
+                                                  let clean = reason.range(of: "^[A-Z_]{2,48}$", options: .regularExpression) != nil ? reason : "RPC_ERROR"
+                                                  text = "Luma · sendCode · \(code) · \(clean)\nНе удалось запросить вход."
+                                              } else {
+                                                  text = "Luma · sendCode · NO_RESPONSE\nНе удалось получить ответ для входа."
+                                              }
+                                          }
+                                          actions.append(TextAlertAction(type: .defaultAction, title: strongSelf.presentationData.strings.Common_OK, action: {}))
+                                          '''+src[b:])
+          src = core.read_text()
+          start=src.index('    var cloudValue:',src.index('public func sendAuthorizationCode('))
+          end=src.index('        enum SendCodeResult',start)
+          # No iCloud, Firebase, missed call or logout token negotiation on the private endpoint.
+          core.write_text(src[:start]+'''    guard OwpengramServers.server(accountBasePath: account.basePath)?.id == OwpengramServers.luma.id else {
+                  return .fail(.generic(info: (400, "LUMA_SERVER_BINDING")))
+              }
+              return (Signal<[Data], NoError>.single([]))
+              |> castError(AuthorizationCodeRequestError.self)
+              |> mapToSignal { _ -> Signal<SendAuthorizationCodeResult, AuthorizationCodeRequestError> in
+                  let sendCode = Api.functions.auth.sendCode(phoneNumber: phoneNumber, apiId: apiId, apiHash: apiHash, settings: .codeSettings(.init(flags: 0, logoutTokens: nil, token: nil, appSandbox: nil)))
+
+          '''+src[end:])
+          edit(core, 'case .sentCodePaymentRequired:\n                        return .never()', 'case .sentCodePaymentRequired:\n                        return .fail(.generic(info: (400, "UNEXPECTED_PAYMENT_REQUIRED")))')
+          edit(core,'if phoneCodeHash.hasPrefix("luma_new_"), phoneCodeHash.utf8.count == 57,','if phoneCodeHash.range(of: "^luma_new_[0-9a-f]{48}$", options: .regularExpression) != nil,')
+          LUMAIOS
+          xcrun swift "$RUNNER_TEMP/luma-login.swift"
+          for source in ios/submodules/AuthorizationUI/Sources/AuthorizationSequence{,PhoneEntry}Controller.swift ios/submodules/TelegramCore/Sources/Authorization.swift ios/submodules/PhoneInputNode/Sources/PhoneInputNode.swift; do
+            xcrun --sdk iphoneos swiftc -frontend -parse "$source"
+          done
+      - name: Luma iOS v9 · match GramSrv TL layer 229
+        run: |
+          set -euo pipefail
+          python3 - <<'LUMALAYER'
+          from pathlib import Path
+          import re, hashlib
+          modules = Path("ios/submodules")
+          core = modules / "TelegramCore/Sources"
+          wire = core / "State/Serialization.swift"
+          scheme = modules / "TelegramApi/swift_scheme.tl"
+          mt = (modules / "MtProtoKit/Sources/MTRequestMessageService.m").read_text()
+          network = (core / "Network/Network.swift").read_text()
+          if '[_serialization currentLayer]' not in mt or 'serialization.currentLayer()' not in network:
+              raise RuntimeError("Check both MTProto initialization paths")
+          def patch(path, before, after):
+              s = path.read_text()
+              if s.count(before) != 1:
+                  raise RuntimeError(f"Changed patch context in {path}: {before[:48]}")
+              path.write_text(s.replace(before,after))
+          # Both initConnection wrapping and the environment use this method.
+          patch(wire, 'public func currentLayer() -> UInt {\n        return 233\n    }',
+                      'public func currentLayer() -> UInt {\n        return 229\n    }')
+          # Pinned reference: iamxvbaba/td v1.3.2, _schema/layers/layer-229.tl.
+          # These methods and result layouts must agree byte for byte.
+          same = {
+              'auth.sendCode': ('a677244f', 'f482dedbaecd01b4bc416f52580bbb9d676d32d29eb0f3f33d638e8520bee575'),
+              'auth.sentCode': ('5e002502', 'be69c2d934296721196cf855f7eae426f4550bbb20e842b69082ea9d54d6d923'),
+              'auth.sentCodeTypeApp': ('3dbb5986', '4d5aa62bcedfe7ca1355d87637ad8555a45761736f599d3d985906f53d0feec7'),
+              'auth.sentCodeTypeSms': ('c000bba2', '4d5aa62bcedfe7ca1355d87637ad8555a45761736f599d3d985906f53d0feec7'),
+              'auth.signUp': ('aac7b717', '61c71055a4603ed3856f5d27f67ca03b747b0d189a2814c939b4b005d9a2b6a4'),
+              'auth.signIn': ('8d52a951', '265a6195cbc1cf80d389ba940a586387f1b9eff7afdfe3ff4f929eb43f4b839e'),
+              'auth.authorization': ('2ea2c0d4', '44ab32f000b79dac1334949ba435b798774aa83b14d0abb6c1ab6fabc4662673'),
+              'auth.authorizationSignUpRequired': ('44747e9a', '517c75592c4178335b1503b720cfbe2661c3a048f3966a746b30f6eb7e2370f2'),
+              'codeSettings': ('ad253d78', '9cab2132846128f03ec8d34c8c4a2fd21562c822d211e62970706bea17efdcac'),
+              'initConnection': ('c1cd5ea9', '30ffb88ab0c1a8309ec43af6232eabaab45b3f7be9925857394f306895eaf99d'),
+              'invokeWithLayer': ('da9b0d0d', 'ee5164f9c75560b737a3c76d60e66a1d8f5be4ed1e4a9d966077c1e68922d610'),
+              'help.getConfig': ('c4f9186b', 'cf1595072255c9da9055e6dba13cb5b500f8e53902c458b33a858e4f195a30c7'),
+              'config': ('cc1a241e', 'dbe57fa2934b2541572eb1f69f7c2376113b4312aea8f8f8f84075e60a9e5b96'),
+              'starGift': ('313a9547', '233e8d297bd282f80c2573c75616d6bbbc2a1c2fef26f94ff3a6e926a1722072'),
+              'payments.getStarGifts': ('c4563590', '4c0597c61dab550006b4babb5dd922b3524e52be52aec3e16697a8fe42bdd5ca'),
+              'payments.starGifts': ('2ed82995', 'be45b74fbc88117f5ed87b3a97eea50afbe49d6027b30a115f6564c28c06e444'),
+              'messageActionStarGift': ('ea2c31d3', 'd6ab3d153fa2a62679e74b2166ab9d17fe5c73d68a0199819eee0d59d3ad499c'),
+              'payments.sendStarsForm': ('7998c914', '7af1d81153d153f5657165d98716ddb2ba01f7d36860d58656f8298530279449'),
+              'payments.paymentResult': ('4e5f810d', 'f1cf86849ffbdf049b849116f1bc9a668eb903cab53a12246bf261664c583e1b'),
+          }
+          # Each changed type below gained only optional fields. Keep Swift field
+          # accessors. The server never sets those flags on a layer-229 response.
+          delta = {
+              'channel': ('7ad15240', 'd49f34c6', ['in_news:flags2.21?true', 'forum_sidebar:flags2.23?true', 'pinned_msg_id:flags2.22?int'], '195c974259c87cd01698c5ac1fa226c409500e8423c3bd08b05dedfb6649dbaa'),
+              'channelFull': ('c4c4dd40', 'a04e8d3a', ['share_theme:flags2.25?ShareTheme'], '15e7bb383de3ed1aae8fbee73580076f4b11a1f1c36e66907df74567e92382f3'),
+              'userFull': ('b90c2afd', '6cbe645', ['wallet_card:flags2.19?wallet.Card', 'share_theme:flags2.27?ShareTheme'], '628e7681624132cbb59d5cfdf19e6a95d68196625cb49722eb5513307854110a'),
+              'messageReplyHeader': ('ddb5ab75', '1b97dd66', ['quote_rich:flags.14?Vector<RichText>'], '9b953479989cbc98337be02148590f518261eeb0aae309bd1cb135d997e9e995'),
+              'inputReplyToMessage': ('75c1ad70', '3bd4b7c2', ['quote_rich:flags.8?Vector<RichText>'], 'd92cedbb528bd66990968d5171f27930ca814b69c74e4213bc34cdcf303afd91'),
+              'urlAuthResultRequest': ('bdca6167', '3cd623ec', ['request_wallet:flags.8?true', 'tc_session_id:flags.9?long', 'tc_client_id:flags.10?string'], '447cf40c1ff18bf2b773b9506d2f63c41cd4ca25ce92d156cb79179637c4e430'),
+          }
+          def parse(src):
+              return {m[1]:(m[2],m[3]) for m in re.finditer(r'^([\w.]+)#([0-9a-f]+)(.*);',src,re.M)}
+          def digest(fields):
+              return hashlib.sha256(' '.join(fields).encode()).hexdigest()
+          src = scheme.read_text()
+          tl = parse(src)
+          for name,(wire_id,layout) in same.items():
+              signature,body = tl[name]
+              if signature != wire_id or digest(body.split()) != layout:
+                  raise RuntimeError(f"Unexpected login or payment schema for {name}")
+          for name,(current,expected,extensions,layout) in delta.items():
+              signature,body = tl[name]
+              fields=body.split()
+              if signature != current or any(x not in fields or ':flags' not in x for x in extensions):
+                  raise RuntimeError(f"Unexpected optional fields on {name}")
+              if digest([x for x in fields if x not in extensions]) != layout:
+                  raise RuntimeError(f"Incompatible required fields on {name}")
+              src,n = re.subn(r'^'+re.escape(name)+'#'+current+r'(?=\s)',name+'#'+expected,src,flags=re.M)
+              if n!=1: raise RuntimeError(name)
+          schema_ids = [int(sig,16) for sig,_ in parse(src).values()]
+          if len(schema_ids)!=len(set(schema_ids)):
+              raise RuntimeError('Duplicate TL constructor')
+          scheme.write_text(src)
+          # quote_rich is not part of layer 229. Use text/entities where available.
+          reply = core / 'ApiUtils/ReplyQuoteApi.swift'
+          patch(reply, '''    if let richText = quote.richText {
+                  result.flags |= 1 << 8
+                  result.rich = richText.map { $0.apiRichText() }
+              } else {''','''    if quote.richText != nil && quote.text.isEmpty { return result }
+              do {''')
+          # Reserve the navigation bar for the random-number button on short displays.
+          phone = modules / 'AuthorizationUI/Sources/AuthorizationSequencePhoneEntryControllerNode.swift'
+          patch(phone,'        insets.top = layout.statusBarHeight ?? 20.0\n        if let inputHeight',
+                      '        insets.top = max(navigationBarHeight, layout.statusBarHeight ?? 20.0)\n        if let inputHeight')
+          patch(modules / 'AuthorizationUI/Sources/AuthorizationSequencePhoneEntryController.swift',
+                'lumaRandom.setTitle("Случайный +7 000", for: .normal)',
+                'lumaRandom.setTitle("Случайный +7 000", for: .normal)\n        lumaRandom.accessibilityIdentifier = "Luma.Phone.Random.TL229"')
+          print(f"Luma iOS v9: layer 229, checked {len(same)} layouts and adapted {len(delta)} constructors")
+          LUMALAYER
+          xcrun --sdk iphoneos swiftc -frontend -parse \
+            ios/submodules/TelegramCore/Sources/State/Serialization.swift \
+            ios/submodules/TelegramCore/Sources/ApiUtils/ReplyQuoteApi.swift \
+            ios/submodules/AuthorizationUI/Sources/AuthorizationSequencePhoneEntryControllerNode.swift
+      - name: Support iOS installations without an App Group
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          python3 - <<'LAUNCH'
+          import os
+          from pathlib import Path
+          delegate = Path("submodules/TelegramUI/Sources/AppDelegate.swift")
+          passcode = Path("submodules/PasscodeCore/Sources/Passcode.swift")
+          app = delegate.read_text()
+          keys = passcode.read_text()
+          def once(src, anchor, text):
+              if src.count(anchor) != 1:
+                  raise SystemExit("Unexpected iOS source near " + anchor[:70])
+              return src.replace(anchor, text, 1)
+          storage = r'''private func lumaStorageBase(group: URL?, support: URL, defaults: UserDefaults) throws -> (url: URL, local: Bool) {
+              let fm = FileManager.default
+              let fallback = support.appendingPathComponent("LumaData", isDirectory: true)
+              let key = "LumaStorageLocationV1"
+              let current = defaults.string(forKey: key)
+              if current == "group" && group == nil {
+                  // Do not create a second, empty database after a signing change.
+                  throw CocoaError(.fileReadNoPermission)
+              }
+              if let shared = group, current != "private", !fm.fileExists(atPath: fallback.path) {
+                  defaults.set("group", forKey: key)
+                  return (shared, false)
+              }
+              try fm.createDirectory(at: fallback, withIntermediateDirectories: true, attributes: nil)
+              defaults.set("private", forKey: key)
+              return (fallback, true)
+          }
+          '''
+          marker = '@objc(AppDelegate) class AppDelegate:'
+          app = once(app, marker, storage + '\n' + marker)
+          anchor = '    @objc var window: UIWindow?'
+          app = once(app, anchor, anchor + r'''
+              private var lumaUsesPrivateStorage = false
+              private var lumaLaunchLabel: UILabel?
+              private var lumaLaunchStage: String? = "L1"
+
+              private func lumaDidOpen() {
+                  self.lumaLaunchStage = nil
+                  self.lumaLaunchLabel?.removeFromSuperview()
+                  self.lumaLaunchLabel = nil
+              }
+
+              private func lumaShowLaunchIssue() {
+                  guard let stage = self.lumaLaunchStage, let window = self.window, self.lumaLaunchLabel == nil else { return }
+                  let label = UILabel()
+                  label.numberOfLines = 0
+                  label.textAlignment = .center
+                  label.textColor = .white
+                  label.backgroundColor = UIColor(white: 0.12, alpha: 0.96)
+                  label.font = UIFont.preferredFont(forTextStyle: .body)
+                  label.layer.cornerRadius = 16
+                  label.clipsToBounds = true
+                  label.isUserInteractionEnabled = false
+                  switch stage {
+                  case "L1":
+                      label.text = "Luma · L1\nХранилище недоступно. Проверьте свободное место и подпись приложения."
+                  case "L2":
+                      label.text = "Luma · L2\nНе удалось настроить защищённое хранилище."
+                  case "L3":
+                      label.text = "Luma · L3\nЗапуск локальной базы занимает больше времени, чем обычно."
+                  default:
+                      label.text = "Luma · L4\nОжидаем готовности экрана входа или чатов."
+                  }
+                  window.addSubview(label)
+                  label.translatesAutoresizingMaskIntoConstraints = false
+                  NSLayoutConstraint.activate([
+                      label.centerXAnchor.constraint(equalTo: window.centerXAnchor),
+                      label.centerYAnchor.constraint(equalTo: window.centerYAnchor),
+                      label.widthAnchor.constraint(equalTo: window.widthAnchor, multiplier: 0.82),
+                      label.heightAnchor.constraint(greaterThanOrEqualToConstant: 160)
+                  ])
+                  self.lumaLaunchLabel = label
+              }
+          ''')
+          old = '''        try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService), privateAccessGroup: {
+                      BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
+                  })
+                  let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)'''
+          new = '''        let appGroupUrl: URL
+                  do {
+                      let fm = FileManager.default
+                      let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                      let group = fm.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+                      let base = try lumaStorageBase(group: group, support: support, defaults: .standard)
+                      appGroupUrl = base.url
+                      self.lumaUsesPrivateStorage = base.local
+                  } catch {
+                      self.lumaLaunchStage = "L1"
+                      return true
+                  }
+                  do {
+                      try PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService, keychainScope: self.lumaUsesPrivateStorage ? "luma.local.v1" : nil), privateAccessGroup: {
+                          BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
+                      })
+                  } catch {
+                      self.lumaLaunchStage = "L2"
+                      return true
+                  }
+                  self.lumaLaunchStage = "L3"'''
+          app = once(app, old, new)
+          app = once(app, '''        guard let appGroupUrl = maybeAppGroupUrl else {
+                      self.mainWindow?.presentNative(UIAlertController(title: nil, message: "Error 2", preferredStyle: .alert))
+                      return true
+                  }''', '')
+          app = once(app, '        configuration.sharedContainerIdentifier = appGroupName',
+                     '        if !self.lumaUsesPrivateStorage {\n            configuration.sharedContainerIdentifier = appGroupName\n        }')
+          marker = '        self.window?.makeKeyAndVisible()'
+          app = once(app, marker, marker + '''
+                  let showImmediately = self.lumaLaunchStage == "L1" || self.lumaLaunchStage == "L2"
+                  DispatchQueue.main.asyncAfter(deadline: .now() + (showImmediately ? 0.0 : 15.0)) { [weak self] in
+                      self?.lumaShowLaunchIssue()
+                  }''')
+          for line in ['self.mainWindow.viewController = context.rootController', 'self.mainWindow.present(context.rootController, on: .root)']:
+              app = once(app, line, 'self.lumaDidOpen()\n                    ' + line)
+          marker = '        self.authContext.set(self.sharedContextPromise.get()'
+          app = once(app, marker, '        if self.lumaLaunchStage != nil { self.lumaLaunchStage = "L4" }\n' + marker)
+          # This build has no extensions. Use the existing, validated private keychain
+          # access group for local installations, without changing passcode enforcement.
+          keys = once(keys, 'try account.hasPrefix("biometric.") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup()',
+                      'try (account.hasPrefix("biometric.") || self.environment.keychainScope == "luma.local.v1") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup()')
+          delegate.write_text(app)
+          passcode.write_text(keys)
+          test = r'''
+          let fm = FileManager.default
+          let token = "luma-test-" + UUID().uuidString
+          let root = fm.temporaryDirectory.appendingPathComponent(token, isDirectory: true)
+          let prefs = UserDefaults(suiteName: token)!
+          defer {
+              try? fm.removeItem(at: root)
+              prefs.removePersistentDomain(forName: token)
+          }
+          let shared = root.appendingPathComponent("shared")
+          try fm.createDirectory(at: shared, withIntermediateDirectories: true, attributes: nil)
+          let first = try lumaStorageBase(group: nil, support: root, defaults: prefs)
+          precondition(first.local && fm.isWritableFile(atPath: first.url.path))
+          let next = try lumaStorageBase(group: shared, support: root, defaults: prefs)
+          precondition(next.url == first.url && next.local)
+          prefs.removePersistentDomain(forName: token)
+          let other = root.appendingPathComponent("other")
+          let normal = try lumaStorageBase(group: shared, support: other, defaults: prefs)
+          precondition(!normal.local && normal.url == shared)
+          do {
+              _ = try lumaStorageBase(group: nil, support: other, defaults: prefs)
+              fatalError("Missing previous shared data must not start a new database")
+          } catch let error as CocoaError {
+              precondition(error.code == .fileReadNoPermission)
+          }
+          print("Luma storage fallback OK")
+          '''
+          Path(os.environ["RUNNER_TEMP"],"luma-storage.swift").write_text("import Foundation\n" + storage + test)
+          LAUNCH
+          xcrun --sdk macosx swift "$RUNNER_TEMP/luma-storage.swift"
+          xcrun --sdk iphoneos swiftc -frontend -parse submodules/TelegramUI/Sources/AppDelegate.swift
+          xcrun --sdk iphoneos swiftc -frontend -parse submodules/PasscodeCore/Sources/Passcode.swift
+      - name: Configure unsigned device packaging for Luma
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          test "$(git -C build-system/bazel-rules/rules_apple rev-parse HEAD)" = 485016eb5b0948cc17307064e7977a6d68e94046
+          python3 - <<'PROFILE'
+          from pathlib import Path
+          path = Path("build-system/bazel-rules/rules_apple/apple/internal/ios_rules.bzl")
+          source = path.read_text()
+          start = source.index("def _ios_application_impl(ctx):")
+          end = source.index("def _ios_app_clip_impl(ctx):", start)
+          app = source[start:end]
+          original = "    if platform_prerequisites.platform.is_device:\n        processor_partials.append(\n            partials.provisioning_profile_partial("
+          if app.count(original) != 1:
+              raise SystemExit("Unexpected rules_apple device packaging rule")
+          # This app is packaged unsigned for signing after download.
+          # Keep the normal profile check for signed products and every other target.
+          guard = """    luma_unsigned = (
+                  label.package == "Telegram" and
+                  label.name == "Telegram" and
+                  "disable_legacy_signing" in features and
+                  provisioning_profile == None
+              )
+              if platform_prerequisites.platform.is_device and not luma_unsigned:"""
+          app = app.replace(original, guard + "\n" + original.split("\n", 1)[1])
+          path.write_text(source[:start] + app + source[end:])
+          print("Prepared //Telegram:Telegram for unsigned device packaging")
+          PROFILE
+      - name: Prepare device build and work around Swift ShareScreen crash
+        id: prepare_ipa
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          python3 - <<'SPEED'
+          from pathlib import Path
+          import os
+          mode = os.environ["LUMA_IOS_MODE"]
+          config = {"fast":"debug_arm64", "release":"release_arm64"}[mode]
+          # Swift 6.3.3 crashes in CopyPropagation on the ShareScreen initializer.
+          # Keep the release optimizations for every other module.
+          path = Path("submodules/TelegramUI/Components/ShareScreen/BUILD")
+          src = path.read_text()
+          anchor = '    copts = [\n        "-warnings-as-errors",'
+          if src.count(anchor) != 1 or 'module_name = "ShareScreen",' not in src:
+              raise SystemExit("ShareScreen build rule has changed")
+          path.write_text(src.replace(anchor,anchor + '\n        "-Onone",',1))
+          if mode == "fast":
+              # Make.py invokes Bazel with argv, without shell quote removal.
+              make = Path("build-system/Make/Make.py")
+              text = make.read_text()
+              for value in ("-j", "{num_threads}"):
+                  key = "--@build_bazel_rules_swift//swift:copt="
+                  text = text.replace(key + '"' + value + '"', key + value)
+              compile(text, str(make), "exec")
+              make.write_text(text)
+          print("Building iPhone IPA with",config)
+          with open(os.environ["GITHUB_OUTPUT"],"a") as out:
+              print("configuration=" + config,file=out)
+          SPEED
+          toolchain="$(xcodebuild -version | awk '/^Build version / {print $3}')"
+          test -n "$toolchain"
+          printf 'prefix=luma-ios-v5-%s-%s-%s-%s-\n' "$(uname -m)" "$toolchain" "$LUMA_IOS_MODE" "$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Rust archives for iOS
+        uses: actions/cache@v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/luma-rust-dist
+          key: luma-rust-v1-1.98.1-${{ runner.arch }}-${{ hashFiles('ios/MODULE.bazel') }}
+      - name: Fetch and verify Rust archives before Bazel
+        working-directory: ios
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          python3 - <<'LUMARUST'
+          import concurrent.futures as futures
+          import hashlib, os, platform, re, subprocess
+          from pathlib import Path
+
+          def archives(module, arch):
+              host = {"arm64": "aarch64", "x86_64": "x86_64"}[arch] + "-apple-darwin"
+              block = module.split("rust.toolchain(", 1)[1].split("\n)", 1)[0]
+              if 'versions = ["1.98.1"]' not in block:
+                  raise SystemExit("Rust version changed. Review the pinned archives.")
+              pins = dict(re.findall(r'"([\w.-]+\.tar\.xz)"\s*:\s*"([0-9a-f]{64})"', block))
+              names = [tool+"-1.98.1-"+host+".tar.xz" for tool in
+                       ("rustc", "cargo", "clippy", "rustfmt", "llvm-tools", "rust-std")]
+              names.append("rust-std-1.98.1-aarch64-apple-ios.tar.xz")
+              if any(name not in pins for name in names):
+                  raise SystemExit("Missing Rust checksums in MODULE.bazel")
+              return {name:pins[name] for name in names}
+
+          def verified(path, expected):
+              if not path.is_file() or path.is_symlink():
+                  return False
+              with path.open("rb") as f:
+                  h = hashlib.sha256()
+                  for chunk in iter(lambda: f.read(1024*1024), b""):
+                      h.update(chunk)
+              return h.hexdigest() == expected
+
+          def fetch(folder, name, sha):
+              path = folder/name
+              if verified(path, sha):
+                  print("Verified cached", name, flush=True)
+                  return
+              path.unlink(missing_ok=True)
+              temp = path.with_suffix(".part")
+              sources = ("https://static.rust-lang.org/dist/",
+                         "https://mirrors.ustc.edu.cn/rust-static/dist/",
+                         "https://mirrors.tuna.tsinghua.edu.cn/rustup/dist/")
+              for source in sources:
+                  try:
+                      print("Fetching", source+name, flush=True)
+                      result = subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                          "--retry", "2", "--retry-delay", "3", "--retry-all-errors", "--connect-timeout", "12",
+                          "--max-time", "150", "--retry-max-time", "180", "-o", str(temp), source+name])
+                      if result.returncode == 0 and verified(temp, sha):
+                          temp.replace(path)
+                          return
+                      if result.returncode == 0:
+                          print("::warning::Checksum mismatch for " + name + ". Rejected download.")
+                  finally:
+                      temp.unlink(missing_ok=True)
+              raise RuntimeError("Could not download a verified copy of " + name)
+
+          def main():
+              pins = archives(Path("MODULE.bazel").read_text(), platform.machine())
+              folder = Path.home()/".cache"/"luma-rust-dist"
+              folder.mkdir(parents=True, exist_ok=True)
+              with futures.ThreadPoolExecutor(max_workers=3) as pool:
+                  tasks = [pool.submit(fetch, folder, name, sha) for name,sha in pins.items()]
+                  for task in tasks:
+                      task.result()
+              with Path(".bazelrc").open("a") as rc:
+                  rc.write("\nbuild --distdir=" + str(folder) + "\n")
+              print("Verified Rust toolchain for", platform.machine(), "and iPhone arm64")
+
+          if __name__ == "__main__":
+              main()
+          LUMARUST
+      - name: Restore Bazel results from previous builds
+        id: ios_cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/luma-bazel
+          key: ${{ steps.prepare_ipa.outputs.prefix }}complete
+          restore-keys: |
+            ${{ steps.prepare_ipa.outputs.prefix }}partial
+      - name: Build device IPA for personal signing
+        id: build_ipa
+        env:
+          CONFIGURATION: ${{ steps.prepare_ipa.outputs.configuration }}
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          python3 -u build-system/Make/Make.py --overrideXcodeVersion --cacheDir "$HOME/.cache/luma-bazel" build --configurationPath build-system/owpengram-configuration.json --xcodeManagedCodesigning --buildNumber="$GITHUB_RUN_NUMBER" --configuration="$CONFIGURATION"
+          cp bazel-bin/Telegram/Telegram.ipa ../Luma-v10.1-TL229-unsigned.ipa
+          unzip -tq ../Luma-v10.1-TL229-unsigned.ipa
+          python3 - <<'PY'
+          import zipfile,plistlib
+          z=zipfile.ZipFile('../Luma-v10.1-TL229-unsigned.ipa')
+          app='Payload/Telegram.app/'
+          p=plistlib.loads(z.read(app+'Info.plist'))
+          assert p['CFBundleIdentifier']=='org.lumaprivate.messenger'
+          assert 'iPhoneOS' in p['CFBundleSupportedPlatforms']
+          assert z.getinfo(app+p['CFBundleExecutable']).file_size>0
+          if app+'embedded.mobileprovision' in z.namelist():
+              raise SystemExit("Unexpected embedded profile in the unsigned IPA")
+          print("Validated Luma device IPA for later signing")
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Luma-iOS-v10.1-TL229
+          path: Luma-v10.1-TL229-unsigned.ipa
+          compression-level: 0
+          if-no-files-found: error
+      - name: Check space for the Bazel cache after compilation
+        if: >-
+          !cancelled() && (steps.build_ipa.outcome == 'success' || steps.build_ipa.outcome == 'failure') &&
+          steps.ios_cache.outputs.cache-hit != 'true' &&
+          (steps.build_ipa.outcome == 'success' || !steps.ios_cache.outputs.cache-matched-key)
+        continue-on-error: true
+        id: cache_budget
+        run: |
+          set -eu
+          folder="$HOME/.cache/luma-bazel"
+          test -d "$folder" || exit 0
+          used=$(du -sk "$folder" | awk '{print $1}')
+          free=$(df -k "$folder" | awk 'END {print $4}')
+          echo "Bazel cache $used KiB, free $free KiB"
+          if (( used > 0 && used < 9*1024*1024 && free > used+524288 )); then
+            echo "save=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Skipping oversized or empty cache, or insufficient disk space."
+          fi
+      - name: Save reusable Bazel results even after a compiler error
+        if: "!cancelled() && steps.cache_budget.outputs.save == 'yes'"
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/luma-bazel
+          key: ${{ steps.prepare_ipa.outputs.prefix }}${{ steps.build_ipa.outcome == 'success' && 'complete' || 'partial' }}
