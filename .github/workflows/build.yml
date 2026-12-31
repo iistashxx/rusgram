@@ -1,7 +1,7 @@
-name: Luma 10.4 - Login
+name: Luma 10.4.1 - iOS login fix
 on:
   push:
-    branches: [luma-login-10-4]
+    branches: [luma-ios-10-4-1]
     paths: ['.github/workflows/build.yml']
   workflow_dispatch:
     inputs:
@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   server:
-    if: github.event_name == 'push' || inputs.platform == 'server' || inputs.platform == 'all'
+    if: inputs.platform == 'server' || inputs.platform == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     services:
@@ -1258,7 +1258,7 @@ jobs:
           path: out/
           if-no-files-found: error
   android:
-    if: github.event_name == 'push' || (inputs.platform != 'ios' && inputs.platform != 'server')
+    if: github.event_name == 'workflow_dispatch' && inputs.platform != 'ios' && inputs.platform != 'server'
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     steps:
@@ -1833,12 +1833,13 @@ jobs:
               p='ios/submodules/AuthorizationUI/Sources/AuthorizationSequencePhoneEntryController.swift'
               old='        self.hasActiveInput = true'
               change(p,old,old+'''
-                  let lumaRandom = UIButton(type: .system)
-                  lumaRandom.setTitle("Случайный +7 000", for: .normal)
-                  lumaRandom.accessibilityLabel = "Случайный номер Luma"
-                  lumaRandom.addTarget(self, action: #selector(self.lumaGenerateNumber), for: .touchUpInside)
-                  lumaRandom.sizeToFit()
-                  self.navigationItem.titleView = lumaRandom''')
+                  let existing = UIButton(type: .system)
+                  existing.setTitle("Войти по номеру", for: .normal)
+                  existing.accessibilityLabel = "Войти в существующий аккаунт Luma"
+                  existing.accessibilityIdentifier = "Luma.Phone.Login.TL229"
+                  existing.addTarget(self, action: #selector(self.lumaLoginDialog), for: .touchUpInside)
+                  existing.sizeToFit()
+                  self.navigationItem.titleView = existing''')
               old='    @objc private func cancelPressed() {'
               change(p,old,'''    @objc private func lumaGenerateNumber() {
                   guard !self.inProgress, self.confirmationController == nil else { return }
@@ -2001,15 +2002,7 @@ jobs:
           phone.write_text(phone.read_text()+'\n'+exact)
           testPath=Path(os.environ["RUNNER_TEMP"])/"luma-login.swift"
           testPath.write_text("import Foundation\n"+testPath.read_text()+'\n'+exact+'\n'+'\n'.join('precondition(lumaAccountNumber('+json.dumps(v,ensure_ascii=False)+') == '+(json.dumps(w) if w else 'nil')+')' for v,w in cases))
-          edit(phone,'        self.navigationItem.titleView = lumaRandom','''        let existing = UIButton(type: .system)
-                  existing.setTitle("Войти по номеру", for: .normal)
-                  existing.accessibilityLabel = "Войти в существующий аккаунт Luma"
-                  existing.addTarget(self, action: #selector(self.lumaLoginDialog), for: .touchUpInside)
-                  existing.sizeToFit()
-                  self.navigationItem.titleView = existing
-                  ''')
-          # Move creation into the same menu so a small phone can show both choices.
-          edit(phone,'        let lumaRandom = UIButton(type: .system)\n        lumaRandom.setTitle("Случайный +7 000", for: .normal)\n        lumaRandom.accessibilityLabel = "Случайный номер Luma"\n        lumaRandom.addTarget(self, action: #selector(self.lumaGenerateNumber), for: .touchUpInside)\n        lumaRandom.sizeToFit()\n','')
+          # Keep registration in the login dialog on small screens.
           edit(phone,'    @objc private func lumaGenerateNumber() {','''    var lumaExistingOnly = false
               @objc private func lumaLoginDialog() {
                   guard !self.inProgress, self.confirmationController == nil,
@@ -2065,7 +2058,7 @@ jobs:
           for source in ios/submodules/AuthorizationUI/Sources/AuthorizationSequence{,PhoneEntry}Controller.swift ios/submodules/TelegramCore/Sources/Authorization.swift ios/submodules/PhoneInputNode/Sources/PhoneInputNode.swift; do
             xcrun --sdk iphoneos swiftc -frontend -parse "$source"
           done
-      - name: Luma iOS v9 · match GramSrv TL layer 229
+      - name: Luma iOS · match GramSrv TL layer 229
         run: |
           set -euo pipefail
           python3 - <<'LUMALAYER'
@@ -2150,14 +2143,12 @@ jobs:
                   result.rich = richText.map { $0.apiRichText() }
               } else {''','''    if quote.richText != nil && quote.text.isEmpty { return result }
               do {''')
-          # Reserve the navigation bar for the random-number button on short displays.
+          # Keep phone entry below the navigation bar on short displays.
           phone = modules / 'AuthorizationUI/Sources/AuthorizationSequencePhoneEntryControllerNode.swift'
           patch(phone,'        insets.top = layout.statusBarHeight ?? 20.0\n        if let inputHeight',
                       '        insets.top = max(navigationBarHeight, layout.statusBarHeight ?? 20.0)\n        if let inputHeight')
-          patch(modules / 'AuthorizationUI/Sources/AuthorizationSequencePhoneEntryController.swift',
-                'lumaRandom.setTitle("Случайный +7 000", for: .normal)',
-                'lumaRandom.setTitle("Случайный +7 000", for: .normal)\n        lumaRandom.accessibilityIdentifier = "Luma.Phone.Random.TL229"')
-          print(f"Luma iOS v9: layer 229, checked {len(same)} layouts and adapted {len(delta)} constructors")
+          # The login controller owns its navigation button. No UI edits here.
+          print(f"Luma iOS 10.4.1: layer 229, checked {len(same)} layouts and adapted {len(delta)} constructors")
           LUMALAYER
           xcrun --sdk iphoneos swiftc -frontend -parse \
             ios/submodules/TelegramCore/Sources/State/Serialization.swift \
@@ -2479,11 +2470,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 -u build-system/Make/Make.py --overrideXcodeVersion --cacheDir "$HOME/.cache/luma-bazel" build --configurationPath build-system/owpengram-configuration.json --xcodeManagedCodesigning --buildNumber="$GITHUB_RUN_NUMBER" --configuration="$CONFIGURATION"
-          cp bazel-bin/Telegram/Telegram.ipa ../Luma-v10.4-TL229-unsigned.ipa
-          unzip -tq ../Luma-v10.4-TL229-unsigned.ipa
+          cp bazel-bin/Telegram/Telegram.ipa ../Luma-v10.4.1-TL229-unsigned.ipa
+          unzip -tq ../Luma-v10.4.1-TL229-unsigned.ipa
           python3 - <<'PY'
           import zipfile,plistlib
-          z=zipfile.ZipFile('../Luma-v10.4-TL229-unsigned.ipa')
+          z=zipfile.ZipFile('../Luma-v10.4.1-TL229-unsigned.ipa')
           app='Payload/Telegram.app/'
           p=plistlib.loads(z.read(app+'Info.plist'))
           assert p['CFBundleIdentifier']=='org.lumaprivate.messenger'
@@ -2495,8 +2486,8 @@ jobs:
           PY
       - uses: actions/upload-artifact@v7
         with:
-          name: Luma-iOS-v10.4-TL229
-          path: Luma-v10.4-TL229-unsigned.ipa
+          name: Luma-iOS-v10.4.1-TL229
+          path: Luma-v10.4.1-TL229-unsigned.ipa
           compression-level: 0
           if-no-files-found: error
       - name: Check space for the Bazel cache after compilation
